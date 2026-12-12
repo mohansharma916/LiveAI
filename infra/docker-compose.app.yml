@@ -1,0 +1,101 @@
+# Full application stack overlay (combine with docker-compose.yml).
+# Usage: docker compose -f infra/docker-compose.yml -f infra/docker-compose.app.yml up --build -d
+
+services:
+  tts-server:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gpu
+    container_name: liveai-tts-server
+    env_file: ../.env
+    environment:
+      - TTS_SERVER_URL=http://0.0.0.0:8001
+    command: ["uv", "--project", "services/tts_server", "run", "python", "services/tts_server/app.py", "--host", "0.0.0.0", "--port", "8001"]
+    volumes:
+      - ../twins:/app/twins
+      - ../models:/app/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  avatar-worker:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gpu
+    container_name: liveai-avatar-worker
+    env_file: ../.env
+    environment:
+      - LIVEKIT_URL=ws://livekit:7880
+    command: ["uv", "run", "python", "-m", "services.avatar_worker.worker", "--host", "0.0.0.0", "--port", "8002"]
+    volumes:
+      - ../twins:/app/twins
+      - ../models:/app/models
+    depends_on:
+      - livekit
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  control-api:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gpu
+    container_name: liveai-control-api
+    env_file: ../.env
+    environment:
+      - LIVEKIT_URL=ws://livekit:7880
+      - TTS_SERVER_URL=http://tts-server:8001
+      - AVATAR_WORKER_URL=http://avatar-worker:8002
+      - QDRANT_HOST=qdrant
+    command: ["uv", "run", "python", "-m", "services.control_api.app", "--host", "0.0.0.0", "--port", "8004"]
+    volumes:
+      - ../twins:/app/twins
+    ports:
+      - "127.0.0.1:8004:8004"
+
+  agent:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gpu
+    container_name: liveai-agent
+    env_file: ../.env
+    environment:
+      - LIVEKIT_URL=ws://livekit:7880
+      - TTS_SERVER_URL=http://tts-server:8001
+      - AVATAR_WORKER_URL=http://avatar-worker:8002
+      - QDRANT_HOST=qdrant
+    command: ["uv", "run", "python", "-m", "agent.main", "start"]
+    volumes:
+      - ../twins:/app/twins
+    depends_on:
+      - livekit
+      - tts-server
+      - avatar-worker
+
+  attendee-webhook:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gpu
+    container_name: liveai-attendee-webhook
+    env_file: ../.env
+    command: ["uv", "run", "uvicorn", "integrations.attendee_webhook:app", "--host", "0.0.0.0", "--port", "8003"]
+    ports:
+      - "8003:8003"
+
+  web:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    container_name: liveai-web
+    ports:
+      - "5173:80"
+    depends_on:
+      - control-api

@@ -1,0 +1,16 @@
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50050
+  # Local Docker Desktop dev uses NODE_IP=127.0.0.1 in docker-compose.yml.
+  # For cloud deployments, use infra/livekit.prod.yaml (via docker-compose.gpu-prod.yml) where use_external_ip: true.
+  use_external_ip: false
+
+# Replace devkey/secret in production (must match .env LIVEKIT_API_KEY / LIVEKIT_API_SECRET)
+keys:
+  devkey: secret_replace_with_32_plus_chars_for_prod
+
+logging:
+  level: info

@@ -1,0 +1,24 @@
+{
+  "subject_name": "Alex (Demo)",
+  "created_at_utc": "2026-12-03T16:53:56.593275+00:00",
+  "source_video_sha256": "09bbde5cbc1f3feb421fd4d51e688db8fbabe7cfc4d37d424a1a668673274bab",
+  "total_duration_sec": 8.0,
+  "consent_end_sec": 1.5,
+  "speech_end_sec": 5.0,
+  "fps": 25,
+  "width": 720,
+  "height": 720,
+  "files": {
+    "consent_clip": "twins/default/twin_consent_clip.mp4",
+    "speak_video": "twins/default/twin_speak_25fps.mp4",
+    "listen_loop": "twins/default/twin_listen_loop.mp4",
+    "portrait": "twins/default/twin_portrait.png",
+    "voice_wav": "twins/default/twin_voice_24k.wav"
+  },
+  "voice_segment_count": 1,
+  "musetalk_config": "twins/default/musetalk_realtime.yaml",
+  "ready_engines": [
+    "loop_preview",
+    "flashhead"
+  ]
+}

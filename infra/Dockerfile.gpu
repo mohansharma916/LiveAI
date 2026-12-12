@@ -1,0 +1,25 @@
+# Linux CUDA GPU container for Live AI Human (RTX 4090 / L40S / A100)
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-venv python3-pip ffmpeg git git-lfs libsndfile1 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml README.md .env.example ./
+COPY agent ./agent
+COPY services ./services
+COPY integrations ./integrations
+COPY scripts ./scripts
+
+RUN uv sync --no-dev
+RUN uv --project services/tts_server sync
+
+EXPOSE 8001 8002 8003 8004
+CMD ["uv", "run", "python", "-m", "agent.main", "start"]

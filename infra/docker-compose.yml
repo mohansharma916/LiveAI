@@ -1,0 +1,29 @@
+# Self-hosted real-time media + memory infrastructure for Live AI Human.
+# For Linux GPU cloud servers, also include docker-compose.gpu-prod.yml (uses livekit.prod.yaml + host network).
+
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: liveai-livekit
+    command: --config /etc/livekit.yaml
+    environment:
+      - NODE_IP=127.0.0.1
+    restart: unless-stopped
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50050:50000-50050/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: liveai-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+volumes:
+  qdrant_storage:

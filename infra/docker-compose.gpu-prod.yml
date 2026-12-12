@@ -1,0 +1,16 @@
+# Production Linux GPU server override: use host networking + livekit.prod.yaml (use_external_ip: true).
+# Usage: docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu-prod.yml up -d
+
+services:
+  livekit:
+    command: --config /etc/livekit.yaml
+    environment:
+      - NODE_IP=
+    network_mode: host
+    ports: []
+    volumes:
+      - ./livekit.prod.yaml:/etc/livekit.yaml:ro
+
+  qdrant:
+    network_mode: host
+    ports: []

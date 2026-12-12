@@ -1,0 +1,21 @@
+{
+  "subject_name": "Mohan Sharma",
+  "created_at_utc": "2026-12-03T19:02:43.689980+00:00",
+  "source_video_sha256": "04742426d8b13242c31c8fa9acff4e3b02ec800f73ada26079c3314ecb12fff9",
+  "total_duration_sec": 14.16,
+  "consent_end_sec": 5.66,
+  "speech_end_sec": 10.2,
+  "fps": 25,
+  "width": 720,
+  "height": 720,
+  "files": {
+    "consent_clip": "twins/mohan-sharma/twin_consent_clip.mp4",
+    "speak_video": "twins/mohan-sharma/twin_speak_25fps.mp4",
+    "listen_loop": "twins/mohan-sharma/twin_listen_loop.mp4",
+    "portrait": "twins/mohan-sharma/twin_portrait.png",
+    "voice_wav": "twins/mohan-sharma/twin_voice_24k.wav"
+  },
+  "consent_verified": true,
+  "consent_transcript": "I, Mohan Sharma, consent to the creation and real time conversational use of a digital twin replica of my voice and likeness.",
+  "uploaded_by": "token:ebbac2e71209"
+}
