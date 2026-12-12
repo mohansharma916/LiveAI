@@ -158,19 +158,26 @@ def test_neural_session_av_alignment_and_isolated_sessions(
 
     class _FakeFlashHeadModel:
         def __init__(self) -> None:
-            self.pipeline = object()
-            self.infer_params: dict[str, object] = {}
+            self.pipeline: dict[str, object] = {"marker": 0}
+            self.cached_audio_len = 12800
+            self.audio_start_idx = 167
+            self.audio_end_idx = 200
+            self.motion_frames_num = 2
+            self.chunk_samples = 3200
+            self._active_portrait: Path | None = None
 
-        def get_base_data(self, _pipeline, portrait_path: str):
-            marker = 111 if "twin_a" in portrait_path else 222
-            return marker
+        def prepare_portrait(self, portrait_path: Path, *, base_seed: int = 42, use_face_crop: bool = True) -> None:
+            resolved = portrait_path.resolve()
+            self.pipeline["marker"] = 111 if "twin_a" in str(resolved) else 222
+            self._active_portrait = resolved
 
-        def get_audio_embedding(self, _pipeline, audio_block: np.ndarray, sample_rate: int = 16000):
-            return len(audio_block)
+        def get_audio_embedding(self, _pipeline, audio_array: np.ndarray, _start: int, _end: int):
+            return len(audio_array)
 
-        def run_pipeline(self, *, pipeline, base_data, audio_embeds, infer_params, chunk_idx: int):
-            count = 5
-            return np.full((count, 16, 16, 3), fill_value=base_data, dtype=np.uint8)
+        def run_pipeline(self, pipeline, _audio_embeds):
+            total = self.motion_frames_num + 5
+            marker = int(pipeline["marker"])  # type: ignore[arg-type]
+            return np.full((total, 16, 16, 3), fill_value=marker, dtype=np.uint8)
 
     p_a = tmp_path / "twin_a.png"
     p_b = tmp_path / "twin_b.png"

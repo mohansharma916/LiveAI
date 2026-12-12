@@ -267,31 +267,64 @@ class FlashHeadSharedModel:
             raise FileNotFoundError(
                 f"SoulX-FlashHead repo not found at {repo_dir}. Run scripts/setup_gpu_models.sh flashhead first."
             )
-        if str(repo_dir) not in sys.path:
-            sys.path.insert(0, str(repo_dir))
+        repo_abs = repo_dir.resolve()
+        ckpt_abs = ckpt_dir.resolve()
+        wav2vec_abs = wav2vec_dir.resolve()
+        if str(repo_abs) not in sys.path:
+            sys.path.insert(0, str(repo_abs))
 
-        from flash_head.inference import (  # type: ignore
-            get_audio_embedding,
-            get_base_data,
-            get_infer_params,
-            get_pipeline,
-            run_pipeline,
-        )
+        prev_cwd = os.getcwd()
+        os.chdir(repo_abs)
+        try:
+            from flash_head.inference import (  # type: ignore
+                get_audio_embedding,
+                get_base_data,
+                get_infer_params,
+                get_pipeline,
+                run_pipeline,
+            )
 
-        self.get_audio_embedding = get_audio_embedding
-        self.get_base_data = get_base_data
-        self.run_pipeline = run_pipeline
-        self.pipeline = get_pipeline(
-            world_size=1,
-            ckpt_dir=str(ckpt_dir),
-            model_type=model_type,
-            wav2vec_dir=str(wav2vec_dir),
+            self.get_audio_embedding = get_audio_embedding
+            self.get_base_data = get_base_data
+            self.run_pipeline = run_pipeline
+            self.pipeline = get_pipeline(
+                world_size=1,
+                ckpt_dir=str(ckpt_abs),
+                model_type=model_type,
+                wav2vec_dir=str(wav2vec_abs),
+            )
+            self.infer_params = get_infer_params()
+        finally:
+            os.chdir(prev_cwd)
+
+        self.sample_rate = int(self.infer_params.get("sample_rate", 16000))
+        self.tgt_fps = int(self.infer_params.get("tgt_fps", 25))
+        self.frame_num = int(self.infer_params.get("frame_num", 33))
+        self.motion_frames_num = int(self.infer_params.get("motion_frames_num", 5))
+        cached_duration = int(self.infer_params.get("cached_audio_duration", 8))
+        self.cached_audio_len = self.sample_rate * cached_duration
+        self.audio_end_idx = cached_duration * self.tgt_fps
+        self.audio_start_idx = max(0, self.audio_end_idx - self.frame_num)
+        slice_len = max(1, self.frame_num - self.motion_frames_num)
+        self.chunk_samples = slice_len * self.sample_rate // self.tgt_fps
+        self._active_portrait: Path | None = None
+
+    def prepare_portrait(self, portrait_path: Path, *, base_seed: int = 42, use_face_crop: bool = True) -> None:
+        """Prepare pipeline portrait conditioning when switching between active twins."""
+        resolved = portrait_path.resolve()
+        if self._active_portrait == resolved:
+            return
+        self.get_base_data(
+            self.pipeline,
+            cond_image_path_or_dir=str(resolved),
+            base_seed=base_seed,
+            use_face_crop=use_face_crop,
         )
-        self.infer_params = get_infer_params(model_type=model_type)
+        self._active_portrait = resolved
 
 
 class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
-    """Per-session SoulX-FlashHead renderer owning isolated portrait data and A/V queues."""
+    """Per-session SoulX-FlashHead renderer owning isolated portrait path, sliding audio cache, and queues."""
 
     def __init__(
         self,
@@ -310,7 +343,8 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             raise FileNotFoundError(f"Twin portrait PNG not found: {portrait_path}")
 
         self._model = shared_model
-        self._base_data = shared_model.get_base_data(shared_model.pipeline, str(portrait_path))
+        self._portrait_path = portrait_path.resolve()
+        self._model.prepare_portrait(self._portrait_path)
         self._idle_fallback = LoopPreviewRenderer(
             listen_video=listen_video,
             speak_video=listen_video,
@@ -318,30 +352,37 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             height=height,
             fps=fps,
         )
-        self._chunk_idx = 0
-        self._init_session_queues(int(os.getenv("FLASHHEAD_CHUNK_SAMPLES", "16000")))
+        self._audio_dq: deque[float] = deque(
+            [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
+        )
+        default_chunk = int(os.getenv("FLASHHEAD_CHUNK_SAMPLES", str(self._model.chunk_samples)))
+        self._init_session_queues(default_chunk)
 
     def next_idle_frame(self) -> bytes:
         return self._idle_fallback.next_idle_frame()
 
     def _synthesize_block_frames(self, audio_block: np.ndarray) -> list[bytes]:
-        embeds = self._model.get_audio_embedding(self._model.pipeline, audio_block, sample_rate=16000)
-        frames = self._model.run_pipeline(
-            pipeline=self._model.pipeline,
-            base_data=self._base_data,
-            audio_embeds=embeds,
-            infer_params=self._model.infer_params,
-            chunk_idx=self._chunk_idx,
+        self._model.prepare_portrait(self._portrait_path)
+        self._audio_dq.extend(audio_block.tolist())
+        audio_window = np.asarray(self._audio_dq, dtype=np.float32)
+        embeds = self._model.get_audio_embedding(
+            self._model.pipeline,
+            audio_window,
+            self._model.audio_start_idx,
+            self._model.audio_end_idx,
         )
-        self._chunk_idx += 1
+        frames = self._model.run_pipeline(self._model.pipeline, embeds)
+        frames = frames[self._model.motion_frames_num :]
         arr = frames.detach().cpu().numpy() if hasattr(frames, "detach") else np.asarray(frames)
         if arr.dtype != np.uint8:
-            arr = np.clip(arr * 255.0 if arr.max() <= 1.0 else arr, 0, 255).astype(np.uint8)
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
         return [_resize_rgb_array(frame, self.width, self.height) for frame in arr]
 
     def reset(self) -> None:
         super().reset()
-        self._chunk_idx = 0
+        self._audio_dq = deque(
+            [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
+        )
 
 
 class MuseTalk15Renderer(_BufferedNeuralMixin):
