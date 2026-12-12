@@ -22,6 +22,7 @@ class AvatarAudioOutput(io.AudioOutput):
         *,
         worker_ws_url: str,
         sample_rate: int = 24000,
+        prebuffer_delay_sec: float = 0.0,
     ) -> None:
         super().__init__(
             label="twin_avatar_audio",
@@ -29,6 +30,7 @@ class AvatarAudioOutput(io.AudioOutput):
             sample_rate=sample_rate,
         )
         self._worker_ws_url = worker_ws_url
+        self._prebuffer_delay_sec = max(0.0, float(prebuffer_delay_sec))
         self._queue: asyncio.Queue[bytes | dict[str, str]] = asyncio.Queue(maxsize=256)
         self._sender_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
@@ -127,7 +129,7 @@ class AvatarAudioOutput(io.AudioOutput):
         if self._flush_task is not None and not self._flush_task.done():
             self._flush_task.cancel()
 
-        duration = self._pushed_duration
+        duration = self._pushed_duration + self._prebuffer_delay_sec
         start_time = self._segment_start
         self._interrupted_event.clear()
         self._flush_task = asyncio.create_task(self._wait_for_playout(duration, start_time))

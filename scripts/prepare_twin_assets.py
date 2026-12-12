@@ -404,6 +404,9 @@ def prepare_twin_assets(
     )
 
     # 5. Extract 24 kHz mono PCM WAV with light high-pass filter & loudness norm for TTS cloning.
+    # Include the spoken consent segment when post-consent speech alone is under 8s so TTS gets >=7s clean speech.
+    voice_start = 0.0 if (speech_end - consent_end) < 8.0 else consent_end
+    voice_end = min(speech_end, voice_start + 20.0)
     _run(
         [
             "ffmpeg",
@@ -411,9 +414,9 @@ def prepare_twin_assets(
             "-i",
             str(input_video),
             "-ss",
-            f"{consent_end:.3f}",
+            f"{voice_start:.3f}",
             "-to",
-            f"{speech_end:.3f}",
+            f"{voice_end:.3f}",
             "-vn",
             "-ac",
             "1",

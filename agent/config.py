@@ -26,14 +26,17 @@ class Settings(BaseSettings):
     google_api_key: str = ""
     openai_api_key: str = ""
     stt_provider: Literal["deepgram", "openai_compatible"] = "deepgram"
-    stt_model: str = "flux-general-en"
+    stt_model: str = "nova-3"
+    stt_language: str = "multi"
     stt_base_url: str = ""
     llm_provider: Literal["google", "openai", "openai_compatible"] = "google"
     llm_model: str = "gemini-3.5-flash-lite"
     llm_base_url: str = ""
 
     # TTS Service
-    tts_engine: Literal["chatterbox", "cosyvoice", "macos_say", "mock"] = "chatterbox"
+    tts_engine: Literal[
+        "chatterbox", "chatterbox_multilingual", "cosyvoice", "macos_say", "mock"
+    ] = "chatterbox"
     tts_server_url: str = "http://127.0.0.1:8001"
     twin_voice_ref_path: Path = Path("./twins/default/twin_voice_24k.wav")
     tts_sample_rate: int = 24000

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from urllib.parse import quote
 
 import httpx
@@ -133,12 +134,20 @@ def _create_llm(settings: Settings):
 
 
 def _create_stt(settings: Settings):
-    """Use Deepgram Flux STTv2, self-hosted OpenAI-compatible STT (Kyutai/Whisper), or OpenAI STT."""
+    """Use Deepgram Nova-3 multilingual STT or Flux STTv2, self-hosted OpenAI-compatible STT, or OpenAI."""
     if settings.stt_provider == "deepgram" and settings.deepgram_api_key:
-        return deepgram.STTv2(
+        if settings.stt_model.startswith("flux"):
+            return deepgram.STTv2(
+                model=settings.stt_model,
+                api_key=settings.deepgram_api_key,
+                eot_threshold=0.7,
+            )
+        return deepgram.STT(
             model=settings.stt_model,
+            language=settings.stt_language,
             api_key=settings.deepgram_api_key,
-            eot_threshold=0.7,
+            interim_results=True,
+            smart_format=True,
         )
     if settings.stt_provider == "openai_compatible" and settings.stt_base_url:
         return openai.STT(
@@ -223,7 +232,10 @@ def _extract_stable_user_id(room: rtc.Room, avatar_worker_identity: str) -> str 
     return None
 
 
-server = AgentServer()
+server = AgentServer(
+    port=int(os.getenv("AGENT_PORT", "8085")),
+    num_idle_processes=int(os.getenv("AGENT_IDLE_PROCESSES", "1")),
+)
 
 
 @server.rtc_session(agent_name="liveai-human-twin")
@@ -292,13 +304,18 @@ async def entrypoint(ctx: JobContext) -> None:
         sample_rate=settings.tts_sample_rate,
     )
 
+    uses_flux_stt = (
+        settings.stt_provider == "deepgram"
+        and bool(settings.deepgram_api_key)
+        and settings.stt_model.startswith("flux")
+    )
     session = AgentSession(
         stt=_create_stt(settings),
         llm=_create_llm(settings),
         tts=tts_plugin,
         vad=silero.VAD.load(),
         turn_handling=TurnHandlingOptions(
-            turn_detection="stt" if settings.deepgram_api_key else "vad",
+            turn_detection="stt" if uses_flux_stt else "vad",
             interruption={
                 "mode": "adaptive",
                 "min_duration": 0.45,
@@ -312,9 +329,11 @@ async def entrypoint(ctx: JobContext) -> None:
     ).rstrip("/")
     room_encoded = quote(ctx.room.name, safe="")
 
+    prebuffer_map = {"flashhead": 1.15, "musetalk": 0.25}
     avatar_output = AvatarAudioOutput(
         worker_ws_url=f"{avatar_ws_base}/ws/{room_encoded}",
         sample_rate=settings.tts_sample_rate,
+        prebuffer_delay_sec=prebuffer_map.get(settings.avatar_engine, 0.0),
     )
     session.output.audio = avatar_output
 
@@ -339,7 +358,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # Dynamically attach the GPU Avatar Worker to this caller's room & selected twin
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             await client.post(
                 f"{settings.avatar_worker_url.rstrip('/')}/sessions/start",
                 json={"room_name": ctx.room.name, "twin_id": twin_profile.twin_id},

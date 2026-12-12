@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,23 +40,42 @@ class SyncedAVBuffer:
         self._flush_requested = False
         self._on_clear = on_clear
         self._lock = asyncio.Lock()
+        self._generation = 0
+        self._work_event = asyncio.Event()
+
+    @property
+    def generation(self) -> int:
+        """Monotonic utterance generation incremented on barge-in clear."""
+        return self._generation
+
+    def has_pending_input(self) -> bool:
+        """Return True when queued PCM or a pending flush remains to be rendered."""
+        return bool(self._pcm_buf) or self._flush_requested
+
+    async def wait_for_input(self) -> None:
+        """Suspend until audio bytes or flush arrives."""
+        await self._work_event.wait()
 
     async def push_pcm(self, chunk: bytes) -> None:
         async with self._lock:
             self._pcm_buf.extend(chunk)
             self._speaking_active = True
             self._flush_requested = False
+            self._work_event.set()
 
     async def mark_flush(self) -> None:
         async with self._lock:
             self._flush_requested = True
             self._speaking_active = len(self._pcm_buf) > 0
+            self._work_event.set()
 
     async def clear(self) -> None:
         async with self._lock:
+            self._generation += 1
             self._pcm_buf.clear()
             self._speaking_active = False
             self._flush_requested = False
+            self._work_event.clear()
             if self._on_clear is not None:
                 self._on_clear()
 
@@ -68,6 +88,8 @@ class SyncedAVBuffer:
                 flushed_now = len(self._pcm_buf) == 0 and self._flush_requested
                 if flushed_now:
                     self._flush_requested = False
+                if not self._pcm_buf and not self._flush_requested:
+                    self._work_event.clear()
                 return pcm_slice, True, flushed_now
             if self._pcm_buf:
                 padded = bytes(self._pcm_buf) + b"\x00" * (
@@ -77,10 +99,12 @@ class SyncedAVBuffer:
                 self._speaking_active = False
                 flushed_now = self._flush_requested
                 self._flush_requested = False
+                self._work_event.clear()
                 return padded, True, flushed_now
             self._speaking_active = False
             flushed_now = self._flush_requested
             self._flush_requested = False
+            self._work_event.clear()
             return b"\x00" * self.bytes_per_video_frame, False, flushed_now
 
     async def pop_video_slice(self) -> tuple[bytes, bool]:
@@ -122,6 +146,25 @@ class LiveKitAvatarPublisher:
         )
         return token.to_jwt()
 
+    def _render_slice(
+        self, pcm_slice: bytes, speaking: bool, flushed: bool
+    ) -> list[tuple[bytes, bytes]]:
+        consume_fn = getattr(self._renderer, "consume_step", None)
+        if callable(consume_fn):
+            return consume_fn(
+                pcm_slice,
+                self._settings.tts_sample_rate,
+                speaking=speaking,
+                flushed=flushed,
+            )
+        rgb, synced = self._renderer.step(
+            pcm_slice,
+            self._settings.tts_sample_rate,
+            speaking=speaking,
+            flushed=flushed,
+        )
+        return [(rgb, synced)] if speaking else []
+
     async def run(
         self,
         room_name: str,
@@ -148,7 +191,7 @@ class LiveKitAvatarPublisher:
                 ),
             )
 
-            audio_source = rtc.AudioSource(self._settings.tts_sample_rate, 1)
+            audio_source = rtc.AudioSource(self._settings.tts_sample_rate, 1, queue_size_ms=2000)
             audio_track = rtc.LocalAudioTrack.create_audio_track("twin-audio", audio_source)
             await self._room.local_participant.publish_track(
                 audio_track,
@@ -158,63 +201,104 @@ class LiveKitAvatarPublisher:
             self._running = True
             frame_interval = 1.0 / self._renderer.fps
             samples_per_frame = self._settings.tts_sample_rate // self._renderer.fps
+            ready_av: deque[tuple[bytes, bytes]] = deque()
+            queue_gen = self._buffer.generation
+
+            async def _render_producer() -> None:
+                nonlocal queue_gen
+                while self._running:
+                    if not self._buffer.has_pending_input():
+                        try:
+                            await asyncio.wait_for(self._buffer.wait_for_input(), timeout=0.25)
+                        except TimeoutError:
+                            continue
+                    gen = self._buffer.generation
+                    if gen != queue_gen:
+                        ready_av.clear()
+                        queue_gen = gen
+                    pcm_slice, speaking, flushed = await self._buffer.pop_step_slice()
+                    if not speaking and not flushed:
+                        continue
+
+                    async with self._render_lock:
+                        batch = await asyncio.to_thread(
+                            self._render_slice, pcm_slice, speaking, flushed
+                        )
+
+                    if self._buffer.generation == gen and batch:
+                        if gen != queue_gen:
+                            ready_av.clear()
+                            queue_gen = gen
+                        ready_av.extend(batch)
+
+            producer_task = asyncio.create_task(_render_producer())
             next_tick = time.monotonic()
             started_at = next_tick
             saw_caller = False
             empty_since: float | None = None
 
-            while self._running and self._room.connection_state == rtc.ConnectionState.CONN_CONNECTED:
-                now = time.monotonic()
-                active_callers = [
-                    p
-                    for p in self._room.remote_participants.values()
-                    if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
-                    and not p.identity.startswith("agent-")
-                ]
-                if active_callers:
-                    saw_caller = True
-                    empty_since = None
-                else:
-                    if empty_since is None:
-                        empty_since = now
-                    if (saw_caller and now - empty_since >= 2.0) or (
-                        not saw_caller and now - started_at >= 60.0
-                    ):
-                        logger.info("Room %s has no active callers; releasing avatar slot", room_name)
-                        break
+            try:
+                while (
+                    self._running
+                    and self._room.connection_state == rtc.ConnectionState.CONN_CONNECTED
+                ):
+                    now = time.monotonic()
+                    active_callers = [
+                        p
+                        for p in self._room.remote_participants.values()
+                        if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+                        and not p.identity.startswith("agent-")
+                    ]
+                    if active_callers:
+                        saw_caller = True
+                        empty_since = None
+                    else:
+                        if empty_since is None:
+                            empty_since = now
+                        if (saw_caller and now - empty_since >= 2.0) or (
+                            not saw_caller and now - started_at >= 60.0
+                        ):
+                            logger.info(
+                                "Room %s has no active callers; releasing avatar slot", room_name
+                            )
+                            break
 
-                pcm_slice, speaking, flushed = await self._buffer.pop_step_slice()
-                async with self._render_lock:
-                    rgb, synced_pcm = await asyncio.to_thread(
-                        self._renderer.step,
-                        pcm_slice,
-                        self._settings.tts_sample_rate,
-                        speaking=speaking,
-                        flushed=flushed,
+                    cur_gen = self._buffer.generation
+                    if cur_gen != queue_gen:
+                        ready_av.clear()
+                        queue_gen = cur_gen
+
+                    if ready_av:
+                        rgb, synced_pcm = ready_av.popleft()
+                    else:
+                        rgb = self._renderer.next_idle_frame()
+                        synced_pcm = b"\x00" * (samples_per_frame * 2)
+
+                    vframe = rtc.VideoFrame(
+                        self._renderer.width,
+                        self._renderer.height,
+                        rtc.VideoBufferType.RGB24,
+                        rgb,
                     )
+                    video_source.capture_frame(vframe)
 
-                vframe = rtc.VideoFrame(
-                    self._renderer.width,
-                    self._renderer.height,
-                    rtc.VideoBufferType.RGB24,
-                    rgb,
-                )
-                video_source.capture_frame(vframe)
+                    aframe = rtc.AudioFrame(
+                        data=synced_pcm,
+                        sample_rate=self._settings.tts_sample_rate,
+                        num_channels=1,
+                        samples_per_channel=samples_per_frame,
+                    )
+                    await audio_source.capture_frame(aframe)
 
-                aframe = rtc.AudioFrame(
-                    data=synced_pcm,
-                    sample_rate=self._settings.tts_sample_rate,
-                    num_channels=1,
-                    samples_per_channel=samples_per_frame,
-                )
-                await audio_source.capture_frame(aframe)
-
-                next_tick += frame_interval
-                sleep_for = next_tick - time.monotonic()
-                if sleep_for > 0:
-                    await asyncio.sleep(sleep_for)
-                else:
-                    next_tick = time.monotonic()
+                    next_tick += frame_interval
+                    sleep_for = next_tick - time.monotonic()
+                    if sleep_for > 0:
+                        await asyncio.sleep(sleep_for)
+                    else:
+                        next_tick = time.monotonic()
+            finally:
+                self._running = False
+                producer_task.cancel()
         finally:
             self._running = False
             if sessions is not None:
@@ -356,9 +440,23 @@ async def ensure_room_session(room_name: str, twin_id: str = "default") -> Avata
         return sessions[room_name]
 
 
+def _prewarm_backend() -> None:
+    """Optionally load neural weights and run one Torch compile warmup pass before serving calls."""
+    t0 = time.perf_counter()
+    renderer = _create_isolated_session_renderer("default")
+    settings, _, _, _, _ = _ensure_initialized()
+    if settings.avatar_engine in ("flashhead", "musetalk"):
+        slice_bytes = b"\x00\x00" * max(1, settings.tts_sample_rate // settings.avatar_fps)
+        renderer.step(slice_bytes, settings.tts_sample_rate, speaking=True, flushed=True)
+        renderer.reset()
+    logger.info("Pre-warmed avatar engine=%s in %.1fs", settings.avatar_engine, time.perf_counter() - t0)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _ensure_initialized()
+    if os.getenv("AVATAR_PREWARM", "false").lower() == "true":
+        await asyncio.to_thread(_prewarm_backend)
     yield
     sessions: dict[str, AvatarRoomSession] = _STATE["sessions"]  # type: ignore[assignment]
     for sess in list(sessions.values()):

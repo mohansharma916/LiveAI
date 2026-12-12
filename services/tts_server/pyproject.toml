@@ -10,4 +10,5 @@ dependencies = [
     "torch>=2.5.0",
     "torchaudio>=2.5.0",
     "chatterbox-tts>=0.1.7",
+    "setuptools<81",
 ]

@@ -1,0 +1,19 @@
+# Local SSH / deploy keys & secrets
+.keys/
+.env
+.env.*
+!.env.example
+
+# Python / Node / Tool caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+web/node_modules/
+web/dist/
+
+# Downloaded weights, third-party clones & logs
+models/
+third_party/
+*.log

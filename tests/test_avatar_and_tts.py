@@ -17,7 +17,11 @@ from agent.avatar_output import AvatarAudioOutput
 from agent.tts_client import LocalCloningTTS
 from services.avatar_worker.engines import LoopPreviewRenderer, SoulXFlashHeadRenderer
 from services.avatar_worker.worker import SyncedAVBuffer
-from services.tts_server.app import app
+from services.tts_server.app import (
+    _ensure_min_duration_wav,
+    _split_script_segments,
+    app,
+)
 
 
 @pytest.mark.asyncio
@@ -165,11 +169,17 @@ def test_neural_session_av_alignment_and_isolated_sessions(
             self.motion_frames_num = 2
             self.chunk_samples = 3200
             self._active_portrait: Path | None = None
+            self.reset_calls = 0
 
-        def prepare_portrait(self, portrait_path: Path, *, base_seed: int = 42, use_face_crop: bool = True) -> None:
+        def prepare_portrait(
+            self, portrait_path: Path, *, base_seed: int = 42, use_face_crop: bool | None = None
+        ) -> None:
             resolved = portrait_path.resolve()
             self.pipeline["marker"] = 111 if "twin_a" in str(resolved) else 222
             self._active_portrait = resolved
+
+        def reset_motion(self, _portrait_path: Path | None = None) -> None:
+            self.reset_calls += 1
 
         def get_audio_embedding(self, _pipeline, audio_array: np.ndarray, _start: int, _end: int):
             return len(audio_array)
@@ -221,3 +231,90 @@ def test_neural_session_av_alignment_and_isolated_sessions(
     # Resetting B on barge-in does not wipe A's pending synchronized slices
     sess_b.reset()
     assert len(sess_a._pending_pcm_slices) == 4
+
+
+def test_ensure_min_duration_wav_extends_short_clip(tmp_path: Path) -> None:
+    import wave
+
+    short_wav = tmp_path / "short.wav"
+    long_wav = tmp_path / "long.wav"
+    sr = 24000
+    for path, secs in ((short_wav, 2.0), (long_wav, 6.0)):
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(b"\x01\x00" * int(sr * secs))
+
+    unchanged, tmp_none = _ensure_min_duration_wav(long_wav, min_seconds=5.5)
+    assert unchanged == long_wav
+    assert tmp_none is None
+
+    extended, tmp_created = _ensure_min_duration_wav(short_wav, min_seconds=5.5)
+    try:
+        assert tmp_created is not None and extended == tmp_created
+        with wave.open(str(extended), "rb") as wf:
+            assert (wf.getnframes() / wf.getframerate()) >= 5.5
+    finally:
+        if tmp_created is not None:
+            tmp_created.unlink(missing_ok=True)
+
+
+def test_split_script_segments_handles_hindi_english_and_tags() -> None:
+    assert _split_script_segments("Hello Kapil! [chuckle] How are you?") == [
+        ("en", "Hello Kapil! How are you?")
+    ]
+    assert _split_script_segments("नमस्ते कपिल, आप कैसे हैं?") == [
+        ("hi", "नमस्ते कपिल, आप कैसे हैं?")
+    ]
+    assert _split_script_segments("Hello! मैं बिल्कुल ठीक हूँ।") == [
+        ("en", "Hello!"),
+        ("hi", "मैं बिल्कुल ठीक हूँ।"),
+    ]
+
+
+def test_flashhead_consume_step_batches_and_resets_motion(tmp_path: Path) -> None:
+    class _Model:
+        sample_rate = 16000
+        tgt_fps = 25
+        frame_num = 7
+        motion_frames_num = 2
+        cached_audio_len = 16000 * 2
+        audio_start_idx = 43
+        audio_end_idx = 50
+        chunk_samples = 3200  # 0.2s = 5 frames @ 25 fps
+
+        def __init__(self) -> None:
+            self.pipeline: dict[str, object] = {}
+            self.resets = 0
+
+        def prepare_portrait(self, _p: Path, **_kw) -> None:
+            return None
+
+        def reset_motion(self, _p: Path | None = None) -> None:
+            self.resets += 1
+
+        def get_audio_embedding(self, _pl, arr: np.ndarray, _s: int, _e: int):
+            return len(arr)
+
+        def run_pipeline(self, _pl, _emb):
+            return np.full((7, 16, 16, 3), fill_value=77, dtype=np.uint8)
+
+    p = tmp_path / "twin.png"
+    p.write_bytes(b"png")
+    model = _Model()
+    renderer = SoulXFlashHeadRenderer(
+        shared_model=model,  # type: ignore[arg-type]
+        portrait_path=p,
+        listen_video=tmp_path / "none.mp4",
+        width=16,
+        height=16,
+        fps=25,
+    )
+    slice_pcm = b"\x05\x00" * 960
+    for _ in range(4):
+        assert renderer.consume_step(slice_pcm, 24000, speaking=True, flushed=False) == []
+    batch = renderer.consume_step(slice_pcm, 24000, speaking=True, flushed=True)
+    assert len(batch) == 5
+    assert all(pcm == slice_pcm and rgb[0] == 77 for rgb, pcm in batch)
+    assert model.resets >= 1

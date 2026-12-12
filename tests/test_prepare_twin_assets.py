@@ -67,3 +67,7 @@ def test_prepare_twin_assets_end_to_end(tmp_path: Path) -> None:
     listen_dur, listen_audio = probe_video(Path(manifest.files["listen_loop"]))
     assert 1.5 <= listen_dur <= 2.5
     assert listen_audio is False
+
+    voice_dur, voice_audio = probe_video(Path(manifest.files["voice_wav"]))
+    assert voice_audio is True
+    assert 3.5 <= voice_dur <= 4.5

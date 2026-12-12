@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
@@ -23,7 +24,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("tts_server")
-_STATE: dict[str, object] = {"engine": None, "mode": "mock", "sample_rate": 24000}
+_STATE: dict[str, object] = {
+    "engine": None,
+    "mode": "mock",
+    "sample_rate": 24000,
+    "lock": threading.Lock(),
+    "cond_key": None,
+}
+_TAG_RE = re.compile(r"\[(chuckle|sigh|laugh)\]", re.IGNORECASE)
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
 
 
 class SynthesizeRequest(BaseModel):
@@ -115,6 +124,21 @@ def _load_tts_engine() -> tuple[object, str]:
             logger.warning("CosyVoice unavailable (%s); falling back to mock TTS stream.", exc)
             return None, "mock"
 
+    if engine_name in ("chatterbox_multilingual", "multilingual"):
+        try:
+            import torch  # type: ignore
+            from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            if device != "cuda":
+                logger.warning("CUDA not detected; falling back to mock TTS stream.")
+                return None, "mock"
+            model = ChatterboxMultilingualTTS.from_pretrained(device=device)
+            logger.info("Loaded ChatterboxMultilingualTTS on CUDA (sr=%s)", model.sr)
+            return model, "chatterbox_multilingual"
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("ChatterboxMultilingual unavailable (%s); trying Turbo.", exc)
+
     try:
         import torch  # type: ignore
         from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
@@ -152,6 +176,100 @@ def health() -> dict[str, object]:
     return {"status": "ok", "mode": _STATE["mode"], "sample_rate": _STATE["sample_rate"]}
 
 
+def _ensure_min_duration_wav(ref_path: Path, min_seconds: float = 5.5) -> tuple[Path, Path | None]:
+    """Repeat short reference WAVs so Chatterbox-Turbo's >5.0s conditioning check always passes."""
+    try:
+        with wave.open(str(ref_path), "rb") as wf:
+            rate = wf.getframerate()
+            nframes = wf.getnframes()
+            if rate <= 0 or nframes <= 0 or (nframes / rate) >= min_seconds:
+                return ref_path, None
+            params = wf.getparams()
+            raw_frames = wf.readframes(nframes)
+    except (wave.Error, OSError):
+        return ref_path, None
+
+    repeats = max(2, math.ceil((min_seconds * rate) / nframes))
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    with wave.open(str(tmp_path), "wb") as wf_out:
+        wf_out.setparams(params)
+        wf_out.writeframes(raw_frames * repeats)
+    return tmp_path, tmp_path
+
+
+def _split_script_segments(text: str, default_lang: str = "en") -> list[tuple[str, str]]:
+    """Group mixed Devanagari/Latin text into language-consistent synthesis spans."""
+    cleaned = _TAG_RE.sub("", text).strip()
+    if not cleaned:
+        return []
+    tokens = re.findall(r"\S+", cleaned)
+    segments: list[tuple[str, str]] = []
+    cur_lang: str | None = None
+    cur_words: list[str] = []
+    for tok in tokens:
+        if _DEVANAGARI_RE.search(tok):
+            tok_lang = "hi"
+        elif re.search(r"[A-Za-z]", tok):
+            tok_lang = default_lang
+        else:
+            tok_lang = cur_lang or default_lang
+        if cur_lang is None or tok_lang == cur_lang:
+            cur_lang = tok_lang
+            cur_words.append(tok)
+        else:
+            segments.append((cur_lang, " ".join(cur_words)))
+            cur_lang = tok_lang
+            cur_words = [tok]
+    if cur_words and cur_lang is not None:
+        segments.append((cur_lang, " ".join(cur_words)))
+    return segments
+
+
+def _generate_chatterbox_multilingual_pcm(
+    engine: object,
+    text: str,
+    ref_path: Path,
+    sample_rate: int,
+) -> Iterator[bytes]:
+    """Synthesize multilingual Hindi/English PCM while caching speaker conditionals per twin WAV."""
+    default_lang = os.getenv("CHATTERBOX_DEFAULT_LANG", "en").strip().lower() or "en"
+    cfg_weight = float(os.getenv("CHATTERBOX_CFG_WEIGHT", "0.35"))
+    exaggeration = float(os.getenv("CHATTERBOX_EXAGGERATION", "0.60"))
+    temperature = float(os.getenv("CHATTERBOX_TEMPERATURE", "0.75"))
+    segments = _split_script_segments(text, default_lang=default_lang)
+    if not segments:
+        return
+
+    stat = ref_path.stat()
+    cond_key = (str(ref_path.resolve()), stat.st_mtime_ns, exaggeration)
+    lock: threading.Lock = _STATE["lock"]  # type: ignore[assignment]
+    samples_per_chunk = int(sample_rate * 0.04)
+
+    with lock:
+        if _STATE.get("cond_key") != cond_key:
+            effective_ref, temp_ref = _ensure_min_duration_wav(ref_path)
+            try:
+                engine.prepare_conditionals(str(effective_ref), exaggeration=exaggeration)  # type: ignore[attr-defined]
+            finally:
+                if temp_ref is not None:
+                    temp_ref.unlink(missing_ok=True)
+            _STATE["cond_key"] = cond_key
+
+        for lang_id, seg_text in segments:
+            wav = engine.generate(  # type: ignore[attr-defined]
+                seg_text,
+                language_id=lang_id,
+                audio_prompt_path=None,
+                exaggeration=exaggeration,
+                cfg_weight=cfg_weight,
+                temperature=temperature,
+            )
+            pcm = (wav.squeeze(0).clamp(-1.0, 1.0).cpu().numpy() * 32767.0).astype("<i2")
+            for idx in range(0, len(pcm), samples_per_chunk):
+                yield pcm[idx : idx + samples_per_chunk].tobytes()
+
+
 @app.post("/v1/tts/stream")
 def tts_stream(req: SynthesizeRequest) -> StreamingResponse:
     """Stream raw s16le mono PCM chunks for the requested text."""
@@ -184,8 +302,19 @@ def tts_stream(req: SynthesizeRequest) -> StreamingResponse:
                 yield pcm.tobytes()
             return
 
+        if mode == "chatterbox_multilingual":
+            yield from _generate_chatterbox_multilingual_pcm(engine, req.text, ref_path, sample_rate)
+            return
+
         # ChatterboxTurboTTS.generate returns a [1, T] tensor; stream in 40 ms PCM chunks.
-        wav = engine.generate(req.text, audio_prompt_path=str(ref_path))  # type: ignore[attr-defined]
+        effective_ref, temp_ref = _ensure_min_duration_wav(ref_path)
+        lock: threading.Lock = _STATE["lock"]  # type: ignore[assignment]
+        try:
+            with lock:
+                wav = engine.generate(req.text, audio_prompt_path=str(effective_ref))  # type: ignore[attr-defined]
+        finally:
+            if temp_ref is not None:
+                temp_ref.unlink(missing_ok=True)
         pcm = (wav.squeeze(0).clamp(-1.0, 1.0).cpu().numpy() * 32767.0).astype("<i2")
         samples_per_chunk = int(sample_rate * 0.04)
         for idx in range(0, len(pcm), samples_per_chunk):

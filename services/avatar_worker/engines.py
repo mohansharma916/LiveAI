@@ -102,12 +102,13 @@ def _resize_rgb_array(frame: np.ndarray, width: int, height: int) -> bytes:
     try:
         import cv2  # type: ignore
 
-        resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+        resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LANCZOS4)
         return np.ascontiguousarray(resized, dtype=np.uint8).tobytes()
     except ImportError:
         from PIL import Image
 
-        img = Image.fromarray(frame.astype(np.uint8), mode="RGB").resize((width, height))
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        img = Image.fromarray(frame.astype(np.uint8), mode="RGB").resize((width, height), resample)
         return img.tobytes()
 
 
@@ -206,6 +207,9 @@ class _BufferedNeuralMixin:
     def _synthesize_block_frames(self, audio_block: np.ndarray) -> list[bytes]:
         raise NotImplementedError
 
+    def _on_utterance_flushed(self) -> None:
+        """Reset continuity buffers after synthesizing the final flushed tail of an utterance."""
+
     def _drain_pending_blocks(self, *, flush: bool = False) -> None:
         while len(self._audio_16k_buf) >= self._block_samples:
             block = self._audio_16k_buf[: self._block_samples]
@@ -220,9 +224,38 @@ class _BufferedNeuralMixin:
             self._audio_16k_buf = np.zeros(0, dtype=np.float32)
             tail_frames = self._synthesize_block_frames(padded)
             self._frame_queue.extend(tail_frames[:missing_slices])
+            self._on_utterance_flushed()
+        elif flush:
+            self._on_utterance_flushed()
 
     def has_pending_output(self) -> bool:
         return bool(self._frame_queue and self._pending_pcm_slices)
+
+    def pop_ready_pair(self) -> tuple[bytes, bytes] | None:
+        """Drain one pre-rendered (rgb_frame, synced_pcm_slice) pair when available."""
+        if self._frame_queue and self._pending_pcm_slices:
+            return self._frame_queue.popleft(), self._pending_pcm_slices.popleft()
+        return None
+
+    def consume_step(
+        self,
+        pcm_s16le: bytes,
+        sample_rate: int,
+        *,
+        speaking: bool,
+        flushed: bool = False,
+    ) -> list[tuple[bytes, bytes]]:
+        """Accumulate speech PCM and return all newly synthesized (rgb, aligned_pcm) pairs."""
+        if speaking:
+            self._pending_pcm_slices.append(pcm_s16le)
+            audio_16k = resample_pcm_s16le_to_float16k(pcm_s16le, sample_rate)
+            if len(audio_16k):
+                self._audio_16k_buf = np.concatenate([self._audio_16k_buf, audio_16k])
+        self._drain_pending_blocks(flush=flushed)
+        pairs: list[tuple[bytes, bytes]] = []
+        while self._frame_queue and self._pending_pcm_slices:
+            pairs.append((self._frame_queue.popleft(), self._pending_pcm_slices.popleft()))
+        return pairs
 
     def render_speech_frame(self, pcm_s16le: bytes, sample_rate: int) -> bytes:
         audio_16k = resample_pcm_s16le_to_float16k(pcm_s16le, sample_rate)
@@ -309,11 +342,19 @@ class FlashHeadSharedModel:
         self.chunk_samples = slice_len * self.sample_rate // self.tgt_fps
         self._active_portrait: Path | None = None
 
-    def prepare_portrait(self, portrait_path: Path, *, base_seed: int = 42, use_face_crop: bool = True) -> None:
+    def prepare_portrait(
+        self,
+        portrait_path: Path,
+        *,
+        base_seed: int = 42,
+        use_face_crop: bool | None = None,
+    ) -> None:
         """Prepare pipeline portrait conditioning when switching between active twins."""
         resolved = portrait_path.resolve()
         if self._active_portrait == resolved:
             return
+        if use_face_crop is None:
+            use_face_crop = os.getenv("FLASHHEAD_USE_FACE_CROP", "false").lower() == "true"
         self.get_base_data(
             self.pipeline,
             cond_image_path_or_dir=str(resolved),
@@ -321,6 +362,14 @@ class FlashHeadSharedModel:
             use_face_crop=use_face_crop,
         )
         self._active_portrait = resolved
+
+    def reset_motion(self, portrait_path: Path | None = None) -> None:
+        """Restore FlashHead latent motion frames back to the resting portrait."""
+        if portrait_path is not None:
+            self.prepare_portrait(portrait_path)
+        reset_fn = getattr(self.pipeline, "reset_person_name", None)
+        if callable(reset_fn):
+            reset_fn()
 
 
 class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
@@ -378,11 +427,15 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             arr = np.clip(arr, 0, 255).astype(np.uint8)
         return [_resize_rgb_array(frame, self.width, self.height) for frame in arr]
 
-    def reset(self) -> None:
-        super().reset()
+    def _on_utterance_flushed(self) -> None:
         self._audio_dq = deque(
             [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
         )
+        self._model.reset_motion(self._portrait_path)
+
+    def reset(self) -> None:
+        super().reset()
+        self._on_utterance_flushed()
 
 
 class MuseTalk15Renderer(_BufferedNeuralMixin):
