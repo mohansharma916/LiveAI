@@ -7,6 +7,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
+import shutil
 import sys
 import tempfile
 from dataclasses import asdict
@@ -21,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from agent.config import Settings, load_settings
@@ -45,13 +48,14 @@ def create_app() -> FastAPI:
     application.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Control-Token", "X-Authenticated-User"],
     )
     return application
 
 
 app = create_app()
+logger = logging.getLogger(__name__)
 
 
 def require_control_auth(request: Request) -> str:
@@ -159,6 +163,41 @@ async def list_twins(_actor: Annotated[str, Depends(require_control_auth)]) -> d
             except (OSError, json.JSONDecodeError):
                 continue
     return {"twins": twins}
+
+
+def _existing_twin_dir(twin_id: str) -> Path:
+    """Resolve an onboarded twin folder; only canonical ids with a manifest can be targeted."""
+    safe_id = sanitize_twin_id(twin_id)
+    twin_dir = load_settings().twins_dir / safe_id
+    if safe_id != twin_id or not (twin_dir / "twin_manifest.json").is_file():
+        raise HTTPException(status_code=404, detail=f"Twin '{twin_id}' not found.")
+    return twin_dir
+
+
+@app.get("/api/twins/{twin_id}/portrait")
+async def get_twin_portrait(
+    twin_id: str,
+    _actor: Annotated[str, Depends(require_control_auth)],
+) -> FileResponse:
+    """Serve the twin's neutral portrait so the idle stage can preview it before joining."""
+    portrait = _existing_twin_dir(twin_id) / "twin_portrait.png"
+    if not portrait.is_file():
+        raise HTTPException(status_code=404, detail=f"Twin '{twin_id}' has no portrait.")
+    return FileResponse(portrait, media_type="image/png")
+
+
+@app.delete("/api/twins/{twin_id}")
+async def delete_twin(
+    twin_id: str,
+    actor: Annotated[str, Depends(require_control_auth)],
+) -> dict[str, str]:
+    """Delete an onboarded twin's folder (voice, video, consent clip); the default twin is kept."""
+    if twin_id == "default":
+        raise HTTPException(status_code=400, detail="The default demo twin cannot be deleted.")
+    twin_dir = _existing_twin_dir(twin_id)
+    await asyncio.to_thread(shutil.rmtree, twin_dir)
+    logger.info("Twin %s deleted by %s", twin_id, actor)
+    return {"deleted": twin_id}
 
 
 @app.post("/api/twins/onboard")

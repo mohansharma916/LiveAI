@@ -174,3 +174,34 @@ async def test_avatar_audio_output_real_websocket_roundtrip_and_barge_in(
         worker_mod._STATE.update(
             {"settings": None, "backends": {}, "render_lock": None, "sessions": {}, "sessions_lock": None}
         )
+
+
+def test_control_api_twin_portrait_and_delete(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TWINS_DIR", str(tmp_path))
+    monkeypatch.setenv("CONTROL_API_TOKEN", "secret-ctrl-token")
+    for twin_id in ("default", "maya"):
+        (tmp_path / twin_id).mkdir()
+        (tmp_path / twin_id / "twin_manifest.json").write_text("{}", encoding="utf-8")
+        (tmp_path / twin_id / "twin_portrait.png").write_bytes(b"\x89PNG-fake")
+    (tmp_path / "no-manifest").mkdir()
+    headers = {"X-Control-Token": "secret-ctrl-token"}
+
+    with TestClient(control_app) as client:
+        assert client.get("/api/twins/maya/portrait").status_code == 401
+        assert client.delete("/api/twins/maya").status_code == 401
+
+        portrait = client.get("/api/twins/maya/portrait", headers=headers)
+        assert portrait.status_code == 200
+        assert portrait.headers["content-type"] == "image/png"
+        assert portrait.content == b"\x89PNG-fake"
+
+        assert client.delete("/api/twins/default", headers=headers).status_code == 400
+        assert client.delete("/api/twins/no-manifest", headers=headers).status_code == 404
+        # Non-canonical ids never resolve to another twin's folder.
+        assert client.delete("/api/twins/Maya", headers=headers).status_code == 404
+        assert client.delete("/api/twins/..%2Fmaya", headers=headers).status_code == 404
+
+        assert client.delete("/api/twins/maya", headers=headers).json() == {"deleted": "maya"}
+        assert not (tmp_path / "maya").exists()
+        assert (tmp_path / "default").exists() and (tmp_path / "no-manifest").exists()
+        assert client.get("/api/twins/maya/portrait", headers=headers).status_code == 404

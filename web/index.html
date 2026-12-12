@@ -7,211 +7,375 @@
     <title>Live AI Human | Real-Time Twin Call</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
-  <body>
+  <body data-call-state="idle">
     <header class="app-header" id="app-header">
-      <h1>Live AI Human Call</h1>
-      <p class="status-pill" id="connection-status" role="status" aria-live="polite">Disconnected</p>
+      <div class="header-brand">
+        <h1>Live AI Human</h1>
+        <span class="badge-muted" id="header-twin-chip">Alex</span>
+      </div>
+      <div class="header-status-group">
+        <p class="status-pill" id="connection-status" role="status" aria-live="polite">
+          Disconnected
+        </p>
+      </div>
     </header>
 
     <main class="call-shell" id="main-content">
       <section class="stage" aria-label="Live AI Twin Video Stage">
         <div class="video-frame" id="twin-stage">
           <video id="twin-video" autoplay playsinline></video>
+          <img id="twin-portrait" class="twin-portrait" alt="" hidden />
           <div class="empty-stage" id="empty-stage">
-            <p>Click Quick Join Call or send your Twin directly into Google Meet or Zoom.</p>
+            <div class="empty-stage-card">
+              <p class="empty-stage-title" id="empty-stage-title">Ready to Connect</p>
+              <p class="empty-stage-subtitle" id="empty-stage-subtitle">
+                Choose a Digital Twin and click Quick Join Call, or dispatch your Twin into Google
+                Meet or Zoom.
+              </p>
+            </div>
           </div>
           <div class="ai-badge" aria-label="AI disclosure badge">AI Digital Twin</div>
+        </div>
+
+        <div class="call-dock" aria-label="In-call audio and expression controls">
+          <button type="button" id="mic-btn" class="btn-secondary" aria-pressed="false" disabled>
+            Mute Mic
+          </button>
+          <div class="dock-mic">
+            <label for="call-mic-level">Your Mic</label>
+            <meter id="call-mic-level" min="0" max="1" low="0.02" high="0.25" optimum="0.35" value="0"></meter>
+          </div>
+          <label class="dock-toggle">
+            <input type="checkbox" id="emotion-toggle" name="emotionToggle" />
+            <span>Share facial cues (local only)</span>
+          </label>
+          <button type="button" id="copy-room-btn" class="btn-secondary">Copy Room</button>
+          <button type="button" id="leave-btn" class="btn-danger" disabled>Leave Call</button>
         </div>
         <audio id="twin-audio" autoplay></audio>
       </section>
 
-      <aside class="controls-panel" id="controls-panel" aria-label="Call Connection and Controls">
-        <div class="twin-bar">
-          <div class="field">
-            <label for="twin-select">Active Digital Twin</label>
-            <select id="twin-select" name="twinId">
-              <option value="default">Alex (Default Demo)</option>
-            </select>
+      <aside class="controls-panel" id="controls-panel" aria-label="Twin Selection and Call Setup">
+        <section class="twin-bar" aria-label="Active Digital Twin">
+          <p id="twin-access-status" class="hint-text" role="status" aria-live="polite" hidden></p>
+          <div class="twin-bar-row">
+            <div class="field">
+              <label for="twin-select">Active Digital Twin</label>
+              <select id="twin-select" name="twinId">
+                <option value="default">Alex (Default Demo)</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              id="open-twin-studio"
+              class="btn-secondary btn-compact"
+              aria-label="New twin"
+              title="Create a new twin"
+            >
+              + New
+            </button>
+            <button type="button" id="delete-twin-btn" class="btn-secondary btn-compact" disabled>
+              Delete
+            </button>
           </div>
-          <button type="button" id="open-twin-studio" class="btn-secondary">
-            + Create / Record Twin
-          </button>
-        </div>
+        </section>
 
-        <form id="join-form" class="join-form">
-          <div class="field">
-            <label for="control-token">API Passcode (CONTROL_API_TOKEN)</label>
+        <div class="field passcode-field">
+          <label for="control-token">Workspace Access Key</label>
+          <div class="input-with-action">
             <input
               id="control-token"
               name="controlToken"
               type="password"
-              placeholder="Required when calling Control API"
+              placeholder="Required for calls &amp; Twin creation"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="passcode-hint"
+            />
+            <button
+              type="button"
+              id="toggle-token-btn"
+              class="btn-secondary btn-icon"
+              aria-pressed="false"
+              aria-label="Show access key"
+            >
+              Show
+            </button>
+          </div>
+          <span id="passcode-hint" class="hint-text">Saved for this browser tab session.</span>
+        </div>
+
+        <div class="mode-tabs">
+          <div class="tablist" role="tablist" aria-label="Call Mode" focusgroup="tablist nomemory">
+            <button
+              type="button"
+              role="tab"
+              id="tab-call"
+              aria-selected="true"
+              focusgroupstart
+            >
+              1-on-1 Call
+            </button>
+            <button type="button" role="tab" id="tab-meet" aria-selected="false">
+              Meet / Zoom Bot
+            </button>
+          </div>
+
+          <div role="tabpanel" id="panel-call" aria-labelledby="tab-call" tabindex="0">
+            <div class="tab-panel-inner">
+              <form id="join-form" class="join-form">
+                <div class="field">
+                  <label for="caller-name">Your Name</label>
+                  <input
+                    id="caller-name"
+                    name="callerName"
+                    type="text"
+                    value="Caller"
+                    autocomplete="name"
+                    required
+                  />
+                </div>
+
+                <details class="advanced-box">
+                  <summary>Room, Memory Profile &amp; Advanced Connection</summary>
+                  <div class="advanced-fields">
+                    <div class="field">
+                      <label for="room-name">Room Name (optional)</label>
+                      <input
+                        id="room-name"
+                        name="roomName"
+                        type="text"
+                        placeholder="Auto-generated unique room if blank"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="caller-user-id">Caller Memory Profile (optional)</label>
+                      <input
+                        id="caller-user-id"
+                        name="userId"
+                        type="text"
+                        placeholder="e.g., alice-work (blank = no memory)"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="livekit-url">LiveKit WebSocket URL</label>
+                      <input
+                        id="livekit-url"
+                        name="livekitUrl"
+                        type="url"
+                        value="ws://localhost:7880"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="room-token">Participant Token (optional override)</label>
+                      <input
+                        id="room-token"
+                        name="roomToken"
+                        type="text"
+                        placeholder="Optional custom session token"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      />
+                    </div>
+                  </div>
+                </details>
+
+                <button type="submit" id="connect-btn" class="btn-primary">Quick Join Call</button>
+              </form>
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            id="panel-meet"
+            aria-labelledby="tab-meet"
+            hidden="until-found"
+          >
+            <div class="tab-panel-inner">
+              <form id="meet-form" class="join-form">
+                <div class="field">
+                  <label for="meeting-url">Meeting URL (Google Meet / Zoom / Teams)</label>
+                  <input
+                    id="meeting-url"
+                    name="meetingUrl"
+                    type="url"
+                    placeholder="https://meet.google.com/abc-defg-hij"
+                    required
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  />
+                </div>
+                <fieldset class="segmented-radios">
+                  <legend>Meeting Bot Mode</legend>
+                  <label>
+                    <input type="radio" name="botProvider" value="attendee" checked />
+                    Self-Hosted Meeting Bot
+                  </label>
+                  <label>
+                    <input type="radio" name="botProvider" value="recall" />
+                    Managed Meeting Bot
+                  </label>
+                </fieldset>
+                <button type="submit" id="meet-btn" class="btn-primary">
+                  Invite Twin to Meeting
+                </button>
+                <p class="hint-text" id="meet-status" role="status" aria-live="polite"></p>
+                <button type="button" id="join-bot-room-btn" class="btn-secondary" hidden>
+                  Join This Bot Room
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <dialog id="twin-dialog" closedby="any" aria-labelledby="twin-dialog-title">
+      <div class="dialog-header">
+        <div>
+          <h1 id="twin-dialog-title">Create Digital Twin</h1>
+          <p class="dialog-subtitle">Record a short 3-phase guided clip or upload a video.</p>
+        </div>
+        <button type="button" id="close-twin-dialog" class="btn-secondary btn-compact">
+          Close
+        </button>
+      </div>
+
+      <form id="twin-onboard-form" class="dialog-body" novalidate>
+        <div class="studio-top-fields">
+          <div class="field">
+            <label for="twin-subject-name">Twin Display Name <span aria-hidden="true">*</span></label>
+            <input
+              id="twin-subject-name"
+              name="subjectName"
+              type="text"
+              placeholder="e.g., Maya Sharma"
+              required
+              autofocus
+            />
+          </div>
+          <div class="field">
+            <label for="twin-studio-token">Workspace Access Key</label>
+            <input
+              id="twin-studio-token"
+              name="studioToken"
+              type="password"
+              placeholder="Synced with main access key"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
             />
           </div>
-          <div class="field">
-            <label for="caller-name">Your Name</label>
-            <input
-              id="caller-name"
-              name="callerName"
-              type="text"
-              value="Caller"
-              autocomplete="name"
-              required
-            />
-          </div>
-          <div class="field">
-            <label for="room-name">Room Name (optional)</label>
-            <input
-              id="room-name"
-              name="roomName"
-              type="text"
-              placeholder="Auto-generated unique room if blank"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-            />
-          </div>
-
-          <details class="advanced-box">
-            <summary>Cross-Call Memory ID &amp; Manual LiveKit Override</summary>
-            <div class="field">
-              <label for="caller-user-id">Stable User ID (for Mem0 Memory)</label>
-              <input
-                id="caller-user-id"
-                name="userId"
-                type="text"
-                placeholder="e.g., alice-work (leave empty for anonymous)"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-              />
-            </div>
-            <div class="field">
-              <label for="livekit-url">LiveKit WebSocket URL</label>
-              <input
-                id="livekit-url"
-                name="livekitUrl"
-                type="url"
-                value="ws://localhost:7880"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-              />
-            </div>
-            <div class="field">
-              <label for="room-token">Participant Token (optional override)</label>
-              <input
-                id="room-token"
-                name="roomToken"
-                type="text"
-                placeholder="Auto-fetched via /api/token if empty"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-              />
-            </div>
-          </details>
-
-          <button type="submit" id="connect-btn" class="btn-primary">Quick Join Call</button>
-        </form>
-
-        <div class="checkbox-field">
-          <input type="checkbox" id="emotion-toggle" name="emotionToggle" />
-          <label for="emotion-toggle">
-            Share facial cues (runs locally via MediaPipe; no webcam video sent)
-          </label>
         </div>
 
-        <div class="call-actions">
-          <button type="button" id="mic-btn" class="btn-secondary" aria-pressed="false" disabled>
-            Mute Mic
-          </button>
-          <button type="button" id="leave-btn" class="btn-danger" disabled>
-            Leave Call
-          </button>
-        </div>
-
-        <hr class="divider" />
-
-        <form id="meet-form" class="join-form">
-          <div class="field">
-            <label for="meeting-url">Send Twin to Google Meet / Zoom / Teams</label>
-            <input
-              id="meeting-url"
-              name="meetingUrl"
-              type="url"
-              placeholder="https://meet.google.com/abc-defg-hij"
-              required
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-            />
-          </div>
-          <div class="field">
-            <label for="bot-provider">Meeting Bot Provider</label>
-            <select id="bot-provider" name="botProvider">
-              <option value="attendee">Attendee (Self-Hosted MIT)</option>
-              <option value="recall">Recall.ai (Managed Fallback)</option>
-            </select>
-          </div>
-          <button type="submit" id="meet-btn" class="btn-secondary">Invite Twin to Meeting</button>
-          <p class="hint-text" id="meet-status" role="status" aria-live="polite"></p>
-        </form>
-      </aside>
-    </main>
-
-    <dialog id="twin-dialog" closedby="any" aria-labelledby="twin-dialog-title">
-      <div class="dialog-header">
-        <h1 id="twin-dialog-title">Digital Twin Studio (Consent &amp; Capture)</h1>
-        <button type="button" id="close-twin-dialog" class="btn-secondary">Close</button>
-      </div>
-
-      <form id="twin-onboard-form" class="dialog-body">
-        <div class="field">
-          <label for="twin-subject-name">Twin Display Name</label>
-          <input
-            id="twin-subject-name"
-            name="subjectName"
-            type="text"
-            placeholder="e.g., Maya"
-            required
-            autofocus
-          />
-        </div>
+        <nav aria-label="Recording Phases">
+          <ol class="phase-stepper" id="phase-stepper">
+            <li>
+              <button
+                type="button"
+                class="phase-pill"
+                data-phase="0"
+                aria-current="step"
+              >
+                <span class="phase-num">1</span>
+                <span>Consent<span class="phase-dur"> (~8s)</span></span>
+              </button>
+            </li>
+            <li>
+              <button type="button" class="phase-pill" data-phase="1">
+                <span class="phase-num">2</span>
+                <span>Speech<span class="phase-dur"> (~15s)</span></span>
+              </button>
+            </li>
+            <li>
+              <button type="button" class="phase-pill" data-phase="2">
+                <span class="phase-num">3</span>
+                <span>Pose<span class="phase-dur"> (~6s)</span></span>
+              </button>
+            </li>
+          </ol>
+        </nav>
 
         <div class="teleprompter-box">
           <div class="teleprompter-top">
-            <strong id="teleprompter-phase">Phase 1 (0:00-0:15) — Spoken Consent</strong>
+            <strong id="teleprompter-phase">Phase 1 of 3 — Spoken Consent</strong>
             <span id="rec-timer" class="status-pill">00:00</span>
           </div>
-          <p id="teleprompter-script">
-            Say clearly: &quot;I, [Your Full Name], consent to the creation and real-time
-            conversational use of a digital twin replica of my voice and likeness.&quot;
+          <p id="teleprompter-script" class="teleprompter-script">
+            Say clearly: &quot;I, [Your Name], consent to the creation and real-time conversational
+            use of a digital twin replica of my voice and likeness.&quot;
           </p>
+
           <video id="recorder-preview" autoplay muted playsinline></video>
+
           <div class="mic-meter-row">
             <label for="rec-mic-level">Mic Level</label>
-            <meter id="rec-mic-level" min="0" max="1" low="0.02" high="0.25" optimum="0.35" value="0"></meter>
+            <meter
+              id="rec-mic-level"
+              min="0"
+              max="1"
+              low="0.02"
+              high="0.25"
+              optimum="0.35"
+              value="0"
+            ></meter>
           </div>
-          <div class="call-actions">
-            <button type="button" id="start-rec-btn" class="btn-secondary">Start Recording</button>
-            <button type="button" id="stop-rec-btn" class="btn-danger" disabled>Stop Recording</button>
+
+          <div class="studio-rec-controls">
+            <button type="button" id="start-rec-btn" class="btn-primary">
+              Start Camera &amp; Record
+            </button>
+            <button type="button" id="next-phase-btn" class="btn-secondary" hidden>
+              Next: Phase 2 — Natural Speech →
+            </button>
+            <button type="button" id="stop-rec-btn" class="btn-danger" disabled>
+              Stop Recording
+            </button>
           </div>
         </div>
 
-        <div class="field">
-          <label for="twin-video-file">Or Upload Pre-Recorded Video (.mp4 / .mov / .webm)</label>
-          <input id="twin-video-file" name="twinVideo" type="file" accept="video/*" />
-        </div>
+        <details class="advanced-box">
+          <summary>Or upload a pre-recorded video (.mp4 / .mov / .webm)</summary>
+          <div class="field upload-field">
+            <label for="twin-video-file">Select Video File</label>
+            <input id="twin-video-file" name="twinVideo" type="file" accept="video/*" />
+          </div>
+        </details>
+
+        <div id="clip-summary-banner" class="clip-summary" hidden></div>
 
         <button type="submit" id="onboard-submit-btn" class="btn-primary">
-          Build Digital Twin Assets
+          Build Digital Twin
         </button>
+        <progress id="twin-upload-progress" class="upload-progress" max="1" aria-label="Twin upload progress" hidden></progress>
         <p id="twin-upload-status" class="hint-text" role="status" aria-live="polite"></p>
+      </form>
+    </dialog>
+
+    <dialog id="delete-twin-dialog" class="confirm-dialog" aria-labelledby="delete-twin-title">
+      <form method="dialog">
+        <h1 id="delete-twin-title">Delete <span id="delete-twin-name">twin</span>?</h1>
+        <p class="dialog-subtitle">
+          This permanently removes the twin's voice, video and consent recording from the server.
+        </p>
+        <div class="confirm-actions">
+          <button type="submit" value="cancel" class="btn-secondary" autofocus>Cancel</button>
+          <button type="submit" value="delete" class="btn-danger">Delete Twin</button>
+        </div>
       </form>
     </dialog>
 

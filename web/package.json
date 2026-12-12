@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --port 5173 --host",
     "build": "vite build",
-    "preview": "vite preview --port 5173 --host"
+    "preview": "vite preview --port 5173 --host",
+    "test": "node --test \"src/**/*.test.js\""
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^0.10.22-rc.20250304",

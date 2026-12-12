@@ -21,7 +21,7 @@ docker compose -f infra/docker-compose.yml up -d
 uv sync --extra dev
 ./scripts/run_demo.sh
 ```
-Open `http://localhost:5173`, paste your `CONTROL_API_TOKEN`, and click **Quick Join Call** (auto-allocates a unique room + server identity and dispatches `liveai-human-twin`) or paste a Google Meet / Zoom link.
+Open `http://localhost:5173`, paste your `CONTROL_API_TOKEN` into **Workspace Access Key**, and click **Quick Join Call** (auto-allocates a unique room + server identity and dispatches `liveai-human-twin`) or paste a Google Meet / Zoom link.
 
 ### 3. Replace Demo Twin With a Real 1–2 Minute Consent Recording
 ```bash

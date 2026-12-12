@@ -13,6 +13,17 @@
   --accent-dark: #5b9dff;
   --danger-light: #b91c1c;
   --danger-dark: #ef4444;
+  --success-light: #15803d;
+  --success-dark: #4ade80;
+  /* Interactive boundaries (WCAG 1.4.11, >= 3:1); --border stays for subtle dividers. */
+  --control-border-light: #6b7280;
+  --control-border-dark: #7c8596;
+  --on-accent-light: #ffffff;
+  --on-accent-dark: #071327;
+  --btn-disabled-bg-light: #e5e7eb;
+  --btn-disabled-bg-dark: #2c3342;
+  --btn-disabled-fg-light: #4b5563;
+  --btn-disabled-fg-dark: #aab2c0;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
@@ -21,6 +32,11 @@
   --border: var(--border-light);
   --accent: var(--accent-light);
   --danger: var(--danger-light);
+  --success: var(--success-light);
+  --control-border: var(--control-border-light);
+  --on-accent: var(--on-accent-light);
+  --btn-disabled-bg: var(--btn-disabled-bg-light);
+  --btn-disabled-fg: var(--btn-disabled-fg-light);
 
   @media (prefers-color-scheme: dark) {
     --bg: var(--bg-dark);
@@ -30,6 +46,11 @@
     --border: var(--border-dark);
     --accent: var(--accent-dark);
     --danger: var(--danger-dark);
+    --success: var(--success-dark);
+    --control-border: var(--control-border-dark);
+    --on-accent: var(--on-accent-dark);
+    --btn-disabled-bg: var(--btn-disabled-bg-dark);
+    --btn-disabled-fg: var(--btn-disabled-fg-dark);
   }
 
   @supports (color: light-dark(white, black)) {
@@ -40,6 +61,11 @@
     --border: light-dark(var(--border-light), var(--border-dark));
     --accent: light-dark(var(--accent-light), var(--accent-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
+    --success: light-dark(var(--success-light), var(--success-dark));
+    --control-border: light-dark(var(--control-border-light), var(--control-border-dark));
+    --on-accent: light-dark(var(--on-accent-light), var(--on-accent-dark));
+    --btn-disabled-bg: light-dark(var(--btn-disabled-bg-light), var(--btn-disabled-bg-dark));
+    --btn-disabled-fg: light-dark(var(--btn-disabled-fg-light), var(--btn-disabled-fg-dark));
   }
 
   color-scheme: light dark;
@@ -50,6 +76,11 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+/* Guarantee author `display` rules never override the HTML `[hidden]` attribute. */
+[hidden] {
+  display: none !important;
 }
 
 body {
@@ -69,14 +100,29 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.9rem 1.25rem;
+  padding: 0.85rem 1.25rem;
   border-block-end: 1px solid var(--border);
   background: var(--surface);
 }
 
+.header-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
 .app-header h1 {
   margin: 0;
-  font-size: clamp(1.1rem, 0.95rem + 0.6vw, 1.5rem);
+  font-size: clamp(1.1rem, 0.95rem + 0.6vw, 1.4rem);
+}
+
+.badge-muted {
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
 }
 
 .status-pill {
@@ -84,24 +130,30 @@ body {
   padding: 0.25rem 0.75rem;
   border-radius: 999px;
   border: 1px solid var(--border);
-  font-size: 0.875rem;
+  font-size: 0.85rem;
   color: var(--muted);
+}
+
+.status-pill.is-live {
+  border-color: var(--success);
+  color: var(--success);
 }
 
 .call-shell {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
   gap: 1.25rem;
   padding: 1.25rem;
-  max-inline-size: 1280px;
+  max-inline-size: 1200px;
   inline-size: 100%;
   margin-inline: auto;
+  align-items: start;
 }
 
-@media (max-width: 860px) {
+@media (max-width: 880px) {
   .call-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr); /* never wider than the viewport, even with long twin names */
   }
 }
 
@@ -109,16 +161,17 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
+  gap: 0.85rem;
 }
 
 .video-frame {
   position: relative;
   aspect-ratio: 1;
   inline-size: 100%;
-  max-inline-size: min(100%, 640px);
+  max-inline-size: min(100%, 512px);
   margin-inline: auto;
   background: #090b10;
-  border-radius: 0.75rem;
+  border-radius: 0.85rem;
   overflow: clip;
   border: 1px solid var(--border);
 }
@@ -137,6 +190,29 @@ body {
   place-items: center;
   padding: 1.5rem;
   text-align: center;
+  background: rgba(9, 11, 16, 0.86);
+  color: #e2e8f0;
+  z-index: 2;
+}
+
+.empty-stage[hidden] {
+  display: none;
+}
+
+.empty-stage-card {
+  max-inline-size: 32ch;
+}
+
+.empty-stage-title {
+  margin: 0 0 0.35rem;
+  font-weight: 600;
+  font-size: 1.05rem;
+  color: #ffffff;
+}
+
+.empty-stage-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
   color: #cbd5e1;
 }
 
@@ -144,35 +220,97 @@ body {
   position: absolute;
   inset-block-start: 0.75rem;
   inset-inline-start: 0.75rem;
+  z-index: 3;
   padding: 0.2rem 0.6rem;
   border-radius: 0.375rem;
-  background: rgba(15, 17, 23, 0.78);
+  background: rgba(15, 17, 23, 0.8);
   color: #f8fafc;
   font-size: 0.75rem;
   font-weight: 600;
 }
 
-.controls-panel {
+.call-dock {
+  inline-size: 100%;
+  max-inline-size: min(100%, 512px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.75rem 0.9rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 0.75rem;
-  padding: 1.25rem;
+}
+
+.dock-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  cursor: pointer;
+  min-block-size: 44px;
+  padding-inline: 0.4rem;
+}
+
+.dock-toggle input[type="checkbox"] {
+  min-block-size: 24px;
+  inline-size: 24px;
+  block-size: 24px;
+}
+
+.controls-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  padding: 1.15rem;
   display: flex;
   flex-direction: column;
   gap: 1rem;
-  align-self: start;
+}
+
+.twin-bar {
+  padding-block-end: 0.85rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.twin-bar-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.6rem;
+}
+
+.twin-bar-row .field {
+  flex: 1;
+  min-inline-size: 0;
+  margin-block-end: 0;
 }
 
 .field {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  margin-block-end: 0.9rem;
+  gap: 0.3rem;
+  margin-block-end: 0.85rem;
+}
+
+.passcode-field {
+  margin-block-end: 0;
 }
 
 .field label {
   font-weight: 600;
-  font-size: 0.9rem;
+  font-size: 0.875rem;
+}
+
+.input-with-action {
+  display: flex;
+  gap: 0.45rem;
+}
+
+.input-with-action input {
+  flex: 1;
+  min-inline-size: 0;
 }
 
 input,
@@ -186,14 +324,66 @@ button {
 
 input,
 select {
-  padding: 0.65rem 0.75rem;
-  border: 1px solid var(--border);
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--control-border);
   background: var(--bg);
   color: var(--text);
 }
 
+.btn-compact {
+  padding-inline: 0.75rem;
+  white-space: nowrap;
+}
+
+.btn-icon {
+  padding-inline: 0.75rem;
+  font-size: 0.85rem;
+}
+
+/* Tabs */
+.mode-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.tablist {
+  display: flex;
+  overflow-x: auto;
+  border-block-end: 1px solid var(--border);
+  gap: 0.25rem;
+}
+
+[role="tab"] {
+  position: relative;
+  flex: 1;
+  min-inline-size: max-content;
+  background: transparent;
+  border: 0;
+  border-radius: 0.4rem 0.4rem 0 0;
+  color: var(--muted);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.92rem;
+}
+
+[role="tab"][aria-selected="true"] {
+  color: var(--accent);
+}
+
+[role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--accent);
+}
+
+/* No padding/margin/border on tabpanel container itself when using hidden="until-found". */
+.tab-panel-inner {
+  padding-block-start: 0.25rem;
+}
+
 .advanced-box {
-  margin-block-end: 0.9rem;
+  margin-block-end: 0.85rem;
   font-size: 0.875rem;
   color: var(--muted);
 }
@@ -203,35 +393,26 @@ select {
   padding-block: 0.35rem;
 }
 
-.divider {
-  border: 0;
-  border-block-start: 1px solid var(--border);
-  margin-block: 0.25rem;
+.advanced-fields {
+  padding-block-start: 0.5rem;
 }
 
 .hint-text {
-  margin: 0.5rem 0 0;
-  font-size: 0.85rem;
+  margin: 0.25rem 0 0;
+  font-size: 0.83rem;
   color: var(--muted);
 }
 
-.twin-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  padding-block-end: 0.75rem;
-  border-block-end: 1px solid var(--border);
+.hint-text.is-error {
+  color: var(--danger);
 }
 
-.twin-bar .field {
-  margin-block-end: 0;
-}
-
+/* Dialog */
 dialog:modal {
   overscroll-behavior: contain;
   margin: auto;
-  inline-size: min(92dvw, 640px);
-  max-block-size: 90dvh;
+  inline-size: min(94dvw, 680px);
+  max-block-size: 92dvh;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -242,20 +423,20 @@ dialog:modal {
 dialog[open] {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.9rem;
   overflow-y: auto;
 }
 
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background-color: rgba(0, 0, 0, 0.55);
+  background-color: rgba(0, 0, 0, 0.58);
   backdrop-filter: blur(3px);
 }
 
 .dialog-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
 }
@@ -265,15 +446,79 @@ dialog::backdrop {
   font-size: 1.2rem;
 }
 
+.dialog-subtitle {
+  margin: 0.15rem 0 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.studio-top-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+@media (max-width: 600px) {
+  .studio-top-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+.phase-stepper {
+  list-style: none;
+  margin: 0 0 0.85rem;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.phase-pill {
+  inline-size: 100%;
+  min-block-size: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.5rem;
+  background: var(--bg);
+  border: 1px solid var(--control-border);
+  color: var(--muted);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.phase-pill[aria-current="step"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.phase-pill.is-done {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.phase-num {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 1.3rem;
+  block-size: 1.3rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.75rem;
+  flex-shrink: 0;
+}
+
 .teleprompter-box {
   background: var(--bg);
   border: 1px solid var(--border);
-  border-radius: 0.65rem;
-  padding: 0.85rem;
+  border-radius: 0.75rem;
+  padding: 0.9rem;
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
-  margin-block-end: 1rem;
+  gap: 0.65rem;
+  margin-block-end: 0.85rem;
 }
 
 .teleprompter-top {
@@ -283,17 +528,24 @@ dialog::backdrop {
   gap: 0.5rem;
 }
 
-.teleprompter-box p {
+.teleprompter-script {
   margin: 0;
-  font-size: 0.9rem;
+  font-size: 0.95rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
 
 .teleprompter-box video {
   inline-size: 100%;
-  aspect-ratio: 16 / 9;
+  max-inline-size: 360px;
+  margin-inline: auto;
+  aspect-ratio: 1;
   background: #090b10;
-  border-radius: 0.5rem;
+  border-radius: 0.6rem;
   object-fit: cover;
+  display: block;
 }
 
 .mic-meter-row {
@@ -309,65 +561,209 @@ dialog::backdrop {
   block-size: 0.75rem;
 }
 
+.studio-rec-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.studio-rec-controls button {
+  flex: 1 1 160px;
+}
+
+.clip-summary {
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--success);
+  font-size: 0.85rem;
+  margin-block-end: 0.85rem;
+}
+
 button {
-  padding: 0.65rem 1rem;
+  padding: 0.6rem 1rem;
   border: 1px solid transparent;
   cursor: pointer;
   font-weight: 600;
 }
 
-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .btn-primary {
   inline-size: 100%;
   background: var(--accent);
-  color: #ffffff;
-}
-
-.call-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 0.75rem;
-}
-
-.checkbox-field {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.6rem;
-  font-size: 0.875rem;
-  color: var(--muted);
-}
-
-.checkbox-field input[type='checkbox'] {
-  min-block-size: 24px;
-  inline-size: 24px;
-  block-size: 24px;
-  margin-block-start: 0.1rem;
-  flex-shrink: 0;
+  color: var(--on-accent);
 }
 
 .btn-secondary {
   background: transparent;
-  border-color: var(--border);
+  border-color: var(--control-border);
   color: var(--text);
 }
 
+/* Same fill in both themes: #b91c1c is 6.47:1 with white; dark --danger (#ef4444) is only 3.76:1. */
 .btn-danger {
-  background: var(--danger);
+  background: var(--danger-light);
   color: #ffffff;
 }
 
-:where(button, input):focus-visible {
+button:not(:disabled):hover {
+  filter: brightness(1.12);
+}
+
+.btn-secondary:not(:disabled):hover,
+.phase-pill:not(:disabled):hover {
+  filter: none;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button {
+    transition: filter 120ms, background-color 120ms;
+  }
+
+  button:not(:disabled):active {
+    transform: translateY(1px);
+  }
+}
+
+button:disabled {
+  background: var(--btn-disabled-bg);
+  border-color: transparent;
+  color: var(--btn-disabled-fg);
+  cursor: not-allowed;
+}
+
+:where(button, input, select, [tabindex]):focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
 }
 
-/* Meeting-bot camera mode (?bot=1): chromeless 1280x720 full-bleed stage for Attendee/Recall */
+/* Idle (not in a call): no in-call dock; on small screens keep Quick Join Call above the fold. */
+body[data-call-state="idle"] .call-dock {
+  display: none;
+}
+
+@media (max-width: 880px) {
+  body[data-call-state="idle"] .video-frame {
+    max-block-size: 200px;
+  }
+}
+
+/* The twin select already names the active twin; keep the header on one line. */
+@media (max-width: 520px) {
+  #header-twin-chip {
+    display: none;
+  }
+}
+
+.upload-field {
+  margin-block-start: 0.65rem;
+}
+
+.segmented-radios {
+  margin: 0 0 0.85rem;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.segmented-radios legend {
+  padding: 0;
+  margin-block-end: 0.3rem;
+  font-weight: 600;
+  font-size: 0.875rem;
+}
+
+.segmented-radios label {
+  flex: 1 1 140px;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-block-size: 48px;
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--control-border);
+  border-radius: 0.5rem;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.segmented-radios label:has(:checked) {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.segmented-radios input {
+  min-block-size: 0;
+  inline-size: 20px;
+  block-size: 20px;
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .phase-dur {
+    display: none;
+  }
+}
+
+/* Idle portrait preview of the selected twin; the message moves to a bottom scrim. */
+.twin-portrait {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  z-index: 1;
+}
+
+body[data-call-state="connected"] .twin-portrait {
+  display: none;
+}
+
+.video-frame:has(.twin-portrait:not([hidden])) .empty-stage {
+  align-items: end;
+  background: linear-gradient(transparent 40%, rgba(9, 11, 16, 0.9));
+}
+
+.dock-mic {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.dock-mic meter {
+  inline-size: 5rem;
+  block-size: 0.75rem;
+}
+
+.upload-progress {
+  inline-size: 100%;
+  block-size: 0.6rem;
+  accent-color: var(--accent);
+}
+
+.confirm-dialog[open] {
+  inline-size: min(94dvw, 420px);
+}
+
+.confirm-dialog h1 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6rem;
+  margin-block-start: 1rem;
+}
+
+/* Meeting-bot camera mode (?bot=1): chromeless full-bleed stage for Attendee/Recall */
 body.bot-mode .app-header,
-body.bot-mode .controls-panel {
+body.bot-mode .controls-panel,
+body.bot-mode .call-dock {
   display: none;
 }
 
@@ -381,6 +777,7 @@ body.bot-mode .call-shell {
 body.bot-mode .video-frame {
   border: 0;
   border-radius: 0;
+  max-inline-size: none;
   aspect-ratio: auto;
   block-size: 100dvh;
 }
