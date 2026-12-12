@@ -28,6 +28,18 @@ class LocalCloningTTS(tts.TTS):
         )
         self._base_url = base_url.rstrip("/")
         self._voice_ref_path = voice_ref_path
+        self._http_client: httpx.AsyncClient | None = None
+
+    def get_http_client(self) -> httpx.AsyncClient:
+        """Return a persistent AsyncClient so consecutive sentences reuse HTTP connections."""
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=30.0)
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        await super().aclose()
 
     @property
     def model(self) -> str:
@@ -55,7 +67,7 @@ async def _stream_sentence_pcm(
     payload = {"text": text, "voice_ref_path": voice_ref_path, "sample_rate": sample_rate}
     async with client.stream("POST", f"{url}/v1/tts/stream", json=payload, timeout=30.0) as resp:
         resp.raise_for_status()
-        async for chunk in resp.aiter_bytes(chunk_size=1920):
+        async for chunk in resp.aiter_bytes(chunk_size=3840):
             if chunk:
                 emitter.push(chunk)
 
@@ -77,13 +89,12 @@ class _LocalChunkedStream(tts.ChunkedStream):
             mime_type="audio/pcm",
             stream=False,
         )
-        async with httpx.AsyncClient() as client:
-            await _stream_sentence_pcm(
-                client,
-                self._plugin._base_url,
-                self._input_text,
-                self._plugin._voice_ref_path,
-                self._plugin.sample_rate,
-                output_emitter,
-            )
+        await _stream_sentence_pcm(
+            self._plugin.get_http_client(),
+            self._plugin._base_url,
+            self._input_text,
+            self._plugin._voice_ref_path,
+            self._plugin.sample_rate,
+            output_emitter,
+        )
         output_emitter.flush()

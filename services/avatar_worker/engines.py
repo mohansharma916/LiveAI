@@ -400,7 +400,12 @@ class _BufferedNeuralMixin:
     def _on_utterance_flushed(self) -> None:
         """Reset continuity buffers after synthesizing the final flushed tail of an utterance."""
 
-    def _drain_pending_blocks(self, *, flush: bool = False) -> None:
+    def _drain_pending_blocks(
+        self,
+        *,
+        flush: bool = False,
+        reset_on_flush: bool = True,
+    ) -> None:
         while len(self._audio_16k_buf) >= self._block_samples:
             block = self._audio_16k_buf[: self._block_samples]
             self._audio_16k_buf = self._audio_16k_buf[self._block_samples :]
@@ -414,9 +419,20 @@ class _BufferedNeuralMixin:
             self._audio_16k_buf = np.zeros(0, dtype=np.float32)
             tail_frames = self._synthesize_block_frames(padded)
             self._frame_queue.extend(tail_frames[:missing_slices])
+            if reset_on_flush:
+                self._on_utterance_flushed()
+        elif flush and reset_on_flush:
             self._on_utterance_flushed()
-        elif flush:
-            self._on_utterance_flushed()
+
+    def drain_pending_tail(self) -> list[tuple[bytes, bytes]]:
+        """Flush buffered partial speech frames during inter-sentence TTS gaps without resetting motion."""
+        if not self._pending_pcm_slices and len(self._audio_16k_buf) == 0:
+            return []
+        self._drain_pending_blocks(flush=True, reset_on_flush=False)
+        pairs: list[tuple[bytes, bytes]] = []
+        while self._frame_queue and self._pending_pcm_slices:
+            pairs.append((self._frame_queue.popleft(), self._pending_pcm_slices.popleft()))
+        return pairs
 
     def has_pending_output(self) -> bool:
         return bool(self._frame_queue and self._pending_pcm_slices)
@@ -586,7 +602,7 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         self._base_portrait_rgb, portrait_loaded = _load_portrait_rgb(self._portrait_path, width, height)
         self._portrait_frame_bytes = self._base_portrait_rgb.tobytes()
 
-        smart_composite = os.getenv("FLASHHEAD_SMART_COMPOSITE", "true").lower() == "true"
+        smart_composite = os.getenv("FLASHHEAD_SMART_COMPOSITE", "false").lower() == "true"
         raw_face_crop = os.getenv("FLASHHEAD_USE_FACE_CROP", "false").lower() == "true"
         crop_ratio = float(os.getenv("FLASHHEAD_COMPOSITE_RATIO", "2.4"))
         self._composite_spec = (
@@ -617,7 +633,7 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         self._use_portrait_idle = portrait_loaded and (
             idle_mode == "portrait"
             or not self._idle_fallback.idle_is_calm
-            or pose_diff > 6.0
+            or pose_diff > 14.0
         )
 
         self._audio_dq: deque[float] = deque(

@@ -423,3 +423,69 @@ def test_chatterbox_multilingual_releases_lock_before_yielding(tmp_path: Path) -
     # Crucial: yielding must NEVER hold the model lock (would deadlock StreamingResponse on slow clients)
     assert not lock.locked()
     list(stream)
+
+
+def test_flashhead_drain_pending_tail_keeps_motion_warm(tmp_path: Path) -> None:
+    class _Model:
+        sample_rate = 16000
+        tgt_fps = 25
+        frame_num = 7
+        motion_frames_num = 2
+        cached_audio_len = 16000 * 2
+        audio_start_idx = 43
+        audio_end_idx = 50
+        chunk_samples = 3200  # 5 frames @ 25 fps
+
+        def __init__(self) -> None:
+            self.pipeline: dict[str, object] = {}
+            self.resets = 0
+
+        def prepare_portrait(self, _p: Path, **_kw) -> None:
+            return None
+
+        def reset_motion(self, _p: Path | None = None) -> None:
+            self.resets += 1
+
+        def get_audio_embedding(self, _pl, arr: np.ndarray, _s: int, _e: int):
+            return len(arr)
+
+        def run_pipeline(self, _pl, _emb):
+            return np.full((7, 16, 16, 3), fill_value=88, dtype=np.uint8)
+
+    p = tmp_path / "twin.png"
+    p.write_bytes(b"png")
+    model = _Model()
+    renderer = SoulXFlashHeadRenderer(
+        shared_model=model,  # type: ignore[arg-type]
+        portrait_path=p,
+        listen_video=tmp_path / "none.mp4",
+        width=16,
+        height=16,
+        fps=25,
+    )
+    slice_pcm = b"\x04\x00" * 960
+    assert renderer.consume_step(slice_pcm, 24000, speaking=True, flushed=False) == []
+    assert renderer.consume_step(slice_pcm, 24000, speaking=True, flushed=False) == []
+    # Inter-sentence TTS gap drains the 2 partial frames WITHOUT resetting motion continuity
+    tail = renderer.drain_pending_tail()
+    assert len(tail) == 2
+    assert model.resets == 0
+    assert renderer.consume_step(b"", 24000, speaking=False, flushed=True) == []
+    assert model.resets == 1
+
+
+@pytest.mark.asyncio
+async def test_local_cloning_tts_reuses_persistent_http_client() -> None:
+    from agent.tts_client import LocalCloningTTS
+
+    plugin = LocalCloningTTS(
+        base_url="http://127.0.0.1:8011",
+        voice_ref_path="twins/default/twin_voice_24k.wav",
+        sample_rate=24000,
+    )
+    c1 = plugin.get_http_client()
+    c2 = plugin.get_http_client()
+    assert c1 is c2
+    assert not c1.is_closed
+    await plugin.aclose()
+    assert c1.is_closed

@@ -202,16 +202,38 @@ class LiveKitAvatarPublisher:
             self._running = True
             frame_interval = 1.0 / self._renderer.fps
             samples_per_frame = self._settings.tts_sample_rate // self._renderer.fps
+            # Pre-seed WebRTC audio jitter cushion so scheduler sleep variance never underruns AudioSource.
+            silent_cushion = b"\x00" * (samples_per_frame * 2)
+            for _ in range(4):
+                await audio_source.capture_frame(
+                    rtc.AudioFrame(
+                        data=silent_cushion,
+                        sample_rate=self._settings.tts_sample_rate,
+                        num_channels=1,
+                        samples_per_channel=samples_per_frame,
+                    )
+                )
+
             ready_av: deque[tuple[bytes, bytes]] = deque()
             queue_gen = self._buffer.generation
 
             async def _render_producer() -> None:
                 nonlocal queue_gen
+                drain_tail_fn = getattr(self._renderer, "drain_pending_tail", None)
                 while self._running:
                     if not self._buffer.has_pending_input():
                         try:
-                            await asyncio.wait_for(self._buffer.wait_for_input(), timeout=0.25)
+                            await asyncio.wait_for(self._buffer.wait_for_input(), timeout=0.16)
                         except TimeoutError:
+                            if callable(drain_tail_fn):
+                                tail_gen = self._buffer.generation
+                                async with self._render_lock:
+                                    tail_batch = await asyncio.to_thread(drain_tail_fn)
+                                if self._buffer.generation == tail_gen and tail_batch:
+                                    if tail_gen != queue_gen:
+                                        ready_av.clear()
+                                        queue_gen = tail_gen
+                                    ready_av.extend(tail_batch)
                             continue
                     gen = self._buffer.generation
                     if gen != queue_gen:
@@ -292,11 +314,12 @@ class LiveKitAvatarPublisher:
                     await audio_source.capture_frame(aframe)
 
                     next_tick += frame_interval
-                    sleep_for = next_tick - time.monotonic()
+                    now_after = time.monotonic()
+                    sleep_for = next_tick - now_after
                     if sleep_for > 0:
                         await asyncio.sleep(sleep_for)
-                    else:
-                        next_tick = time.monotonic()
+                    elif now_after - next_tick > 0.25:
+                        next_tick = now_after
             finally:
                 self._running = False
                 producer_task.cancel()

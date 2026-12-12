@@ -341,6 +341,7 @@ async def entrypoint(ctx: JobContext) -> None:
         for task in audio_tasks:
             task.cancel()
         await avatar_output.aclose()
+        await tts_plugin.aclose()
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 await client.post(
