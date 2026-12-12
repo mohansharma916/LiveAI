@@ -1,8 +1,10 @@
-import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceLandmarker } from '@mediapipe/tasks-vision';
+// Served by Vite from the installed package, so the WASM always matches the JS version (no CDN).
+import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_internal.js?url';
+import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_internal.wasm?url';
 
-const WASM_ROOT = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm';
-const MODEL_URL =
-  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+// Vendored from storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/
+const MODEL_URL = '/mediapipe/face_landmarker.task';
 
 function scoreMap(categories) {
   const out = Object.create(null);
@@ -46,8 +48,8 @@ export class LocalBlendshapeSensor {
 
   async start() {
     if (!this.landmarker) {
-      const fileset = await FilesetResolver.forVisionTasks(WASM_ROOT);
-      this.landmarker = await FaceLandmarker.createFromOptions(fileset, {
+      // SIMD build only: every browser that runs this app (Chrome 91+, Safari 16.4+, Firefox 89+) has Wasm SIMD.
+      this.landmarker = await FaceLandmarker.createFromOptions({ wasmLoaderPath, wasmBinaryPath }, {
         baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
         runningMode: 'VIDEO',
         numFaces: 1,

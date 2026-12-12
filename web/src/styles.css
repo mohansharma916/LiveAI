@@ -760,6 +760,51 @@ body[data-call-state="connected"] .twin-portrait {
   margin-block-start: 1rem;
 }
 
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Live captions (WCAG 1.2.4) over the bottom of the stage. */
+.captions {
+  position: absolute;
+  inset-inline: 0.75rem;
+  inset-block-end: 0.75rem;
+  z-index: 3;
+  padding: 0.45rem 0.7rem;
+  border-radius: 0.5rem;
+  background: rgba(9, 11, 16, 0.85);
+  color: #ffffff;
+  font-size: 0.95rem;
+  line-height: 1.4;
+}
+
+.captions p {
+  margin: 0;
+}
+
+.captions strong {
+  color: #cbd5e1;
+}
+
+/* Ring while the twin is speaking; outline is not clipped by the frame's overflow. */
+.video-frame.is-speaking {
+  outline: 3px solid var(--success);
+  outline-offset: 2px;
+}
+
+body.bot-mode .captions {
+  display: none;
+}
+
+body.bot-mode .video-frame.is-speaking {
+  outline: none;
+}
+
 /* Meeting-bot camera mode (?bot=1): chromeless full-bleed stage for Attendee/Recall */
 body.bot-mode .app-header,
 body.bot-mode .controls-panel,

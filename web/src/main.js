@@ -36,6 +36,10 @@ const deleteTwinNameEl = document.getElementById('delete-twin-name');
 const copyRoomBtn = document.getElementById('copy-room-btn');
 const callMicLevel = document.getElementById('call-mic-level');
 const joinBotRoomBtn = document.getElementById('join-bot-room-btn');
+const stageFrame = document.getElementById('twin-stage');
+const captionsEl = document.getElementById('captions');
+const captionsLiveEl = document.getElementById('captions-live');
+const captionsToggle = document.getElementById('captions-toggle');
 
 const TOKEN_STORAGE_KEY = 'liveai_control_token';
 const params = new URLSearchParams(window.location.search);
@@ -46,6 +50,8 @@ let micMuted = false;
 let knownTwinIds = new Set();
 let currentRoom = '';
 let stopCallMeter = null;
+let twinVideoIdentity = '';
+const captionLines = new Map(); // segment id -> { who, text }; only the latest two are shown
 
 const sensor = new LocalBlendshapeSensor((summary) => {
   if (!activeRoom || activeRoom.state !== 'connected') return;
@@ -78,6 +84,49 @@ const IDLE_TITLE = 'Ready to Connect';
 const IDLE_SUBTITLE =
   'Choose a Digital Twin and click Quick Join Call, or dispatch your Twin into Google Meet or Zoom.';
 
+function twinName() {
+  return twinSelect?.options[twinSelect.selectedIndex]?.textContent || 'Twin';
+}
+
+// The twin is the agent (transcripts) or whoever publishes the stage video (the avatar worker's audio).
+function isTwinParticipant(participant) {
+  return Boolean(participant && (participant.isAgent || participant.identity === twinVideoIdentity));
+}
+
+function renderCaptions() {
+  if (!captionsEl) return;
+  captionsEl.replaceChildren(
+    ...[...captionLines.values()].map(({ who, text }) => {
+      const line = document.createElement('p');
+      const speaker = document.createElement('strong');
+      speaker.textContent = `${who}: `;
+      line.append(speaker, text);
+      return line;
+    }),
+  );
+  captionsEl.hidden = !captionsToggle?.checked || captionLines.size === 0;
+}
+
+function showCaption(id, who, text, final) {
+  captionLines.set(id, { who, text });
+  while (captionLines.size > 2) captionLines.delete(captionLines.keys().next().value);
+  renderCaptions();
+  if (final && text.trim() && captionsToggle?.checked && captionsLiveEl) {
+    captionsLiveEl.textContent = `${who}: ${text}`;
+  }
+}
+
+function setTwinSpeaking(speaking) {
+  stageFrame?.classList.toggle('is-speaking', speaking);
+}
+
+function clearCaptions() {
+  captionLines.clear();
+  renderCaptions();
+  if (captionsLiveEl) captionsLiveEl.textContent = '';
+  setTwinSpeaking(false);
+}
+
 function startCallMeter(stream) {
   stopCallMeter?.();
   stopCallMeter = startLevelMeter(stream, (level) => {
@@ -99,6 +148,8 @@ function setCallState(connected, roomName = '') {
   if (!connected) {
     stopCallMeter?.();
     stopCallMeter = null;
+    twinVideoIdentity = '';
+    clearCaptions();
   }
   micBtn.disabled = !connected;
   leaveBtn.disabled = !connected;
@@ -146,8 +197,12 @@ function startDemoFeed() {
   videoEl.srcObject = stream;
   return {
     mic: null,
+    captionTimer: 0,
+    finalTimer: 0,
     stop() {
       cancelAnimationFrame(raf);
+      clearInterval(this.captionTimer);
+      clearTimeout(this.finalTimer);
       for (const track of [...stream.getTracks(), ...(this.mic?.getTracks() ?? [])]) track.stop();
       videoEl.srcObject = null;
     },
@@ -162,6 +217,7 @@ async function connectDemoCall() {
   showEmptyStage('Connected — Starting Twin Camera...', 'Joined room demo-room. Your AI Twin will appear in a moment.');
   await wait(1200);
   demoFeed = startDemoFeed();
+  startDemoCaptions(demoFeed);
   // Real mic (if allowed) so the in-call level meter can be checked in demo mode too.
   demoFeed.mic = (await navigator.mediaDevices?.getUserMedia({ audio: true }).catch(() => null)) ?? null;
   if (demoFeed.mic) startCallMeter(demoFeed.mic);
@@ -169,8 +225,34 @@ async function connectDemoCall() {
   setCallState(true, 'demo-room');
 }
 
-function attachRemoteTrack(track) {
+const DEMO_SCRIPT = [
+  ['twin', 'Hi! I am your digital twin. How can I help you today?'],
+  ['you', 'Can you hear me clearly?'],
+  ['twin', 'Loud and clear. In demo mode these captions and the speaking ring are simulated.'],
+];
+
+// Demo mode: replay a scripted exchange (interim then final) so captions and the ring can be styled.
+function startDemoCaptions(feed) {
+  let step = 0;
+  const say = () => {
+    const [role, text] = DEMO_SCRIPT[step % DEMO_SCRIPT.length];
+    const id = `demo-${step}`;
+    const who = role === 'twin' ? twinName() : 'You';
+    step += 1;
+    setTwinSpeaking(role === 'twin');
+    showCaption(id, who, `${text.split(' ').slice(0, 4).join(' ')}…`, false);
+    feed.finalTimer = setTimeout(() => {
+      showCaption(id, who, text, true);
+      setTwinSpeaking(false);
+    }, 900);
+  };
+  say();
+  feed.captionTimer = setInterval(say, 3000);
+}
+
+function attachRemoteTrack(track, _publication, participant) {
   if (track.kind === Track.Kind.Video) {
+    if (participant) twinVideoIdentity = participant.identity;
     track.attach(videoEl);
     hideEmptyStage();
   } else if (track.kind === Track.Kind.Audio) {
@@ -199,6 +281,18 @@ async function connectToCall(url, token) {
 
   room.on(RoomEvent.TrackSubscribed, attachRemoteTrack);
   room.on(RoomEvent.TrackUnsubscribed, detachRemoteTrack);
+  // livekit-client rebuilds these from the agent's lk.transcription text streams.
+  room.on(RoomEvent.TranscriptionReceived, (segments, participant) => {
+    const who = participant?.isLocal
+      ? 'You'
+      : isTwinParticipant(participant)
+        ? twinName()
+        : participant?.name || participant?.identity || 'Guest';
+    for (const segment of segments) showCaption(segment.id, who, segment.text, segment.final);
+  });
+  room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+    setTwinSpeaking(speakers.some(isTwinParticipant));
+  });
   room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
     if (!room.canPlaybackAudio) {
       setStatus('Audio paused — click the stage to enable sound.', { live: true });
@@ -232,7 +326,7 @@ async function connectToCall(url, token) {
   for (const participant of room.remoteParticipants.values()) {
     for (const pub of participant.trackPublications.values()) {
       if (pub.isSubscribed && pub.track) {
-        attachRemoteTrack(pub.track);
+        attachRemoteTrack(pub.track, pub, participant);
         if (pub.track.kind === Track.Kind.Video) hasRemoteVideo = true;
       }
     }
@@ -416,6 +510,8 @@ joinBotRoomBtn?.addEventListener('click', () => {
   joinBotRoomBtn.hidden = true;
   form?.requestSubmit();
 });
+
+captionsToggle?.addEventListener('change', renderCaptions);
 
 emotionToggle?.addEventListener('change', () => {
   if (!activeRoom || activeRoom.state !== 'connected') return;

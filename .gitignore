@@ -17,3 +17,7 @@ web/dist/
 models/
 third_party/
 *.log
+
+# Playwright output
+web/test-results/
+web/playwright-report/

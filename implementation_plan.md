@@ -52,8 +52,8 @@ The full repository document is also saved at [`reports/Live_AI_Human_UI_UX_Reme
 ---
 
 ## Phase 4 — Live Captions, Offline Assets & Automated UI Regression Tests
-- Wire LiveKit `RoomEvent.TranscriptionReceived` & `ActiveSpeakersChanged` into a toggleable caption bar (`WCAG 1.2.2`).
-- Bundle `@mediapipe/tasks-vision` WASM & model assets under `web/public/` instead of external CDNs.
+- Wire LiveKit `RoomEvent.TranscriptionReceived` & `ActiveSpeakersChanged` into a toggleable caption bar (`WCAG 1.2.4`, live captions).
+- Serve `@mediapipe/tasks-vision` WASM from the installed npm package (Vite `?url` imports) and vendor the face model under `web/public/mediapipe/` instead of external CDNs.
 - Add automated headless UI/contrast/overflow assertions (`pytest` + Vite + headless browser checks). There is no CI config and no Playwright dependency yet, so both must be added first.
 
 ---

@@ -35,7 +35,10 @@
             </div>
           </div>
           <div class="ai-badge" aria-label="AI disclosure badge">AI Digital Twin</div>
+          <!-- Visual captions; screen readers get final lines only via #captions-live (no interim churn). -->
+          <div class="captions" id="captions" aria-hidden="true" hidden></div>
         </div>
+        <p class="sr-only" id="captions-live" aria-live="polite"></p>
 
         <div class="call-dock" aria-label="In-call audio and expression controls">
           <button type="button" id="mic-btn" class="btn-secondary" aria-pressed="false" disabled>
@@ -48,6 +51,10 @@
           <label class="dock-toggle">
             <input type="checkbox" id="emotion-toggle" name="emotionToggle" />
             <span>Share facial cues (local only)</span>
+          </label>
+          <label class="dock-toggle">
+            <input type="checkbox" id="captions-toggle" name="captionsToggle" checked />
+            <span>Captions</span>
           </label>
           <button type="button" id="copy-room-btn" class="btn-secondary">Copy Room</button>
           <button type="button" id="leave-btn" class="btn-danger" disabled>Leave Call</button>

@@ -103,7 +103,7 @@
 
 ## Phase 4 — Live Captions, Offline Resilience & Automated UI Tests (Later)
 
-1. **Live Closed Captions (`WCAG 1.2.2`):** Listen to LiveKit `RoomEvent.TranscriptionReceived` & `RoomEvent.ActiveSpeakersChanged` in `web/src/main.js` to display a toggleable live caption strip (`aria-live="polite"`) and active speaker ring on `.video-frame`.
+1. **Live Closed Captions (`WCAG 1.2.4`):** Listen to LiveKit `RoomEvent.TranscriptionReceived` & `RoomEvent.ActiveSpeakersChanged` in `web/src/main.js` to display a toggleable live caption strip (`aria-live="polite"`) and active speaker ring on `.video-frame`.
 2. **Local MediaPipe Asset Hosting:** Vendor `@mediapipe/tasks-vision` WASM + `face_landmarker.task` into `web/public/mediapipe/` instead of external `cdn.jsdelivr.net` / `storage.googleapis.com` URLs for reliable corporate/firewall behavior.
 3. **Automated UI Regression Suite:** Add headless browser checks (`tests/` Playwright/Node or Vitest DOM suite) verifying dark/light contrast, roving tablist focus, `empty-stage` hiding, modal state reset, and mobile (`390×844`) zero horizontal overflow on every PR.
 
