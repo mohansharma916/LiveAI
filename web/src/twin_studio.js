@@ -166,8 +166,8 @@ export function initTwinStudio({ getHeaders, onTwinCreated }) {
       startMicMeter(stream);
 
       const recOptions = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
-        ? { mimeType: 'video/webm;codecs=vp8,opus' }
-        : undefined;
+        ? { mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 6_000_000 }
+        : { videoBitsPerSecond: 6_000_000 };
       recorder = recOptions ? new MediaRecorder(stream, recOptions) : new MediaRecorder(stream);
 
       recorder.ondataavailable = (e) => {

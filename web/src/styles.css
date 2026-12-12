@@ -108,22 +108,25 @@ body {
 .stage {
   display: flex;
   flex-direction: column;
+  align-items: center;
 }
 
 .video-frame {
   position: relative;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 1;
   inline-size: 100%;
+  max-inline-size: min(100%, 640px);
+  margin-inline: auto;
   background: #090b10;
   border-radius: 0.75rem;
-  overflow: hidden;
+  overflow: clip;
   border: 1px solid var(--border);
 }
 
 .video-frame video {
   inline-size: 100%;
   block-size: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 

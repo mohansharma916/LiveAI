@@ -6,9 +6,11 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -95,21 +97,208 @@ def resample_pcm_s16le_to_float16k(pcm_s16le: bytes, src_rate: int) -> np.ndarra
     return np.interp(dst_x, src_x, audio).astype(np.float32)
 
 
-def _resize_rgb_array(frame: np.ndarray, width: int, height: int) -> bytes:
-    """Resize/crop uint8 HxWx3 RGB array to (height, width, 3) bytes."""
+def _resize_rgb_array_np(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Resize uint8 HxWx3 RGB array to uint8 (height, width, 3) using Lanczos4."""
     if frame.shape[0] == height and frame.shape[1] == width:
-        return np.ascontiguousarray(frame, dtype=np.uint8).tobytes()
+        return np.ascontiguousarray(frame, dtype=np.uint8)
     try:
         import cv2  # type: ignore
 
         resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LANCZOS4)
-        return np.ascontiguousarray(resized, dtype=np.uint8).tobytes()
+        return np.ascontiguousarray(resized, dtype=np.uint8)
     except ImportError:
         from PIL import Image
 
         resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
         img = Image.fromarray(frame.astype(np.uint8), mode="RGB").resize((width, height), resample)
-        return img.tobytes()
+        return np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+
+
+def _resize_rgb_array(frame: np.ndarray, width: int, height: int) -> bytes:
+    """Resize uint8 HxWx3 RGB array to contiguous (height, width, 3) raw bytes."""
+    return _resize_rgb_array_np(frame, width, height).tobytes()
+
+
+def _select_calm_idle_frames(
+    frames: list[bytes],
+    width: int,
+    height: int,
+    *,
+    mouth_diff_threshold: float | None = None,
+) -> tuple[list[bytes], bool]:
+    """Filter out talking mouth frames from listen_video so idle never moves lips on silence."""
+    if len(frames) <= 2:
+        return frames, True
+
+    threshold = (
+        mouth_diff_threshold
+        if mouth_diff_threshold is not None
+        else float(os.getenv("IDLE_MOUTH_DIFF_THRESHOLD", "1.6"))
+    )
+    y1, y2 = int(height * 0.48), max(int(height * 0.80), int(height * 0.48) + 1)
+    x1, x2 = int(width * 0.30), max(int(width * 0.70), int(width * 0.30) + 1)
+    rois = [
+        np.frombuffer(f, dtype=np.uint8).reshape((height, width, 3))[y1:y2, x1:x2].astype(np.float32)
+        for f in frames
+    ]
+    deltas = [float(np.mean(np.abs(rois[i + 1] - rois[i]))) for i in range(len(rois) - 1)]
+    if max(deltas) <= threshold:
+        return frames, True
+
+    win_len = min(len(frames), max(12, len(frames) // 3))
+    if win_len >= 2 and win_len < len(frames):
+        best_start = 0
+        best_mean = float("inf")
+        for start in range(len(frames) - win_len + 1):
+            win_mean = float(np.mean(deltas[start : start + win_len - 1]))
+            if win_mean < best_mean:
+                best_mean = win_mean
+                best_start = start
+        win_deltas = deltas[best_start : best_start + win_len - 1]
+        if win_deltas and max(win_deltas) <= threshold:
+            return frames[best_start : best_start + win_len], True
+
+    # Entire clip had mouth movement; hold the single calmest frame instead of mouthing on silence.
+    per_frame_motion = [
+        deltas[0] if i == 0 else deltas[-1] if i == len(frames) - 1 else 0.5 * (deltas[i - 1] + deltas[i])
+        for i in range(len(frames))
+    ]
+    calmest_idx = int(np.argmin(per_frame_motion))
+    logger.warning(
+        "listen_video contains mouth motion (max_delta=%.2f > %.2f); holding calmest idle frame #%d",
+        max(deltas),
+        threshold,
+        calmest_idx,
+    )
+    return [frames[calmest_idx]], False
+
+
+def _load_portrait_rgb(portrait_path: Path, width: int, height: int) -> tuple[np.ndarray, bool]:
+    """Load portrait PNG as uint8 RGB array fit/cropped to (height, width, 3), returning (arr, ok)."""
+    try:
+        from PIL import Image, ImageOps
+
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        with Image.open(portrait_path) as img:
+            fitted = ImageOps.fit(img.convert("RGB"), (width, height), method=resample)
+            return np.ascontiguousarray(np.asarray(fitted, dtype=np.uint8)), True
+    except (OSError, ImportError, ValueError, RuntimeError) as exc:
+        logger.warning("Failed decoding portrait %s (%s); using synthetic neutral fallback.", portrait_path, exc)
+        return np.full((height, width, 3), 24, dtype=np.uint8), False
+
+
+def compute_face_crop_box(
+    bbox_abs: tuple[float, float, float, float],
+    img_w: int,
+    img_h: int,
+    *,
+    ratio: float = 2.4,
+    max_face_width_frac: float = 0.58,
+    max_crop_frac: float = 0.90,
+) -> tuple[int, int, int, int] | None:
+    """Compute square head+neck crop box inside (img_w, img_h), or None if crop isn't needed."""
+    x1, y1, x2, y2 = bbox_abs
+    face_w = max(1.0, float(x2 - x1))
+    if face_w / max(1, img_w) >= max_face_width_frac:
+        return None
+    side = min(img_w, img_h, max(256, round(face_w * ratio)))
+    if side / max(1, min(img_w, img_h)) >= max_crop_frac:
+        return None
+    cx = 0.5 * (x1 + x2)
+    cy = 0.5 * (y1 + y2)
+    nx1 = round(cx - 0.5 * side)
+    ny1 = round(cy - 0.55 * side)
+    nx1 = max(0, min(img_w - side, nx1))
+    ny1 = max(0, min(img_h - side, ny1))
+    return nx1, ny1, nx1 + side, ny1 + side
+
+
+def build_feather_alpha_mask(width: int, height: int, *, inner_r: float = 0.72, outer_r: float = 0.96) -> np.ndarray:
+    """Build smooth cosine-feathered elliptical mask (H, W, 1) float32 in [0.0, 1.0]."""
+    ys = (np.arange(height, dtype=np.float32) + 0.5) / max(1, height) - 0.5
+    xs = (np.arange(width, dtype=np.float32) + 0.5) / max(1, width) - 0.5
+    gy, gx = np.meshgrid(ys * 2.0, xs * 2.0, indexing="ij")
+    r = np.sqrt(gx * gx + gy * gy)
+    t = np.clip((r - inner_r) / max(1e-4, outer_r - inner_r), 0.0, 1.0)
+    alpha = 0.5 * (1.0 + np.cos(np.pi * t))
+    return alpha.astype(np.float32)[:, :, None]
+
+
+@dataclass
+class FaceCompositeSpec:
+    """Smooth feathered composite mapping high-density FlashHead face output onto full-res portrait."""
+
+    base_rgb: np.ndarray
+    crop_box: tuple[int, int, int, int]
+    alpha: np.ndarray
+    inv_alpha: np.ndarray
+    crop_portrait_path: Path
+
+    def compose(self, generated_rgb: np.ndarray) -> bytes:
+        x1, y1, x2, y2 = self.crop_box
+        patch = _resize_rgb_array_np(generated_rgb, x2 - x1, y2 - y1).astype(np.float32)
+        bg = self.base_rgb[y1:y2, x1:x2].astype(np.float32)
+        blended = np.clip(patch * self.alpha + bg * self.inv_alpha, 0.0, 255.0).astype(np.uint8)
+        out = self.base_rgb.copy()
+        out[y1:y2, x1:x2] = blended
+        return out.tobytes()
+
+
+def build_face_composite_spec(
+    *,
+    portrait_path: Path,
+    base_rgb: np.ndarray,
+    crop_ratio: float = 2.4,
+    face_detector: Any | None = None,
+) -> FaceCompositeSpec | None:
+    """Create FaceCompositeSpec when face detection succeeds and a tighter crop increases face pixels."""
+    if face_detector is None:
+        try:
+            from flash_head.utils.cpu_face_handler import CPUFaceHandler  # type: ignore
+
+            face_detector = CPUFaceHandler()
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logger.debug("CPUFaceHandler unavailable for smart face composite: %s", exc)
+            return None
+
+    try:
+        boxes, _ = face_detector(base_rgb)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        logger.warning("Face detection failed during smart composite setup: %s", exc)
+        return None
+    if boxes is None or len(boxes) == 0:
+        return None
+
+    ih, iw = base_rgb.shape[:2]
+    b0 = boxes[0]
+    bbox_abs = (float(b0[0]) * iw, float(b0[1]) * ih, float(b0[2]) * iw, float(b0[3]) * ih)
+    crop_box = compute_face_crop_box(bbox_abs, iw, ih, ratio=crop_ratio)
+    if crop_box is None:
+        return None
+
+    cx1, cy1, cx2, cy2 = crop_box
+    crop_512 = _resize_rgb_array_np(base_rgb[cy1:cy2, cx1:cx2], 512, 512)
+    crop_path = portrait_path.parent / f".flashhead_crop_{cx1}_{cy1}_{cx2}_{cy2}.png"
+    try:
+        from PIL import Image
+
+        Image.fromarray(crop_512, mode="RGB").save(crop_path)
+    except OSError:
+        fd, tmp_name = tempfile.mkstemp(prefix="flashhead_crop_", suffix=".png")
+        os.close(fd)
+        crop_path = Path(tmp_name)
+        from PIL import Image
+
+        Image.fromarray(crop_512, mode="RGB").save(crop_path)
+
+    alpha = build_feather_alpha_mask(cx2 - cx1, cy2 - cy1)
+    return FaceCompositeSpec(
+        base_rgb=base_rgb,
+        crop_box=crop_box,
+        alpha=alpha,
+        inv_alpha=1.0 - alpha,
+        crop_portrait_path=crop_path,
+    )
 
 
 class LoopPreviewRenderer:
@@ -127,14 +316,15 @@ class LoopPreviewRenderer:
         self.width = width
         self.height = height
         self.fps = fps
-        self._listen_frames = _build_pingpong_cycle(
-            _decode_mp4_to_rgb_frames(listen_video, width, height, max_seconds=max_loop_seconds)
-        )
+        raw_listen = _decode_mp4_to_rgb_frames(listen_video, width, height, max_seconds=max_loop_seconds)
+        calm_listen, self.idle_is_calm = _select_calm_idle_frames(raw_listen, width, height)
+        self._listen_frames = _build_pingpong_cycle(calm_listen)
         self._speak_frames = _build_pingpong_cycle(
             _decode_mp4_to_rgb_frames(speak_video, width, height, max_seconds=max_loop_seconds)
         )
         if not self._listen_frames:
             self._listen_frames = [self._synthetic_frame(speaking=False, energy=0.0)]
+            self.idle_is_calm = False
         if not self._speak_frames:
             self._speak_frames = self._listen_frames
         self._listen_idx = 0
@@ -393,7 +583,26 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
 
         self._model = shared_model
         self._portrait_path = portrait_path.resolve()
-        self._model.prepare_portrait(self._portrait_path)
+        self._base_portrait_rgb, portrait_loaded = _load_portrait_rgb(self._portrait_path, width, height)
+        self._portrait_frame_bytes = self._base_portrait_rgb.tobytes()
+
+        smart_composite = os.getenv("FLASHHEAD_SMART_COMPOSITE", "true").lower() == "true"
+        raw_face_crop = os.getenv("FLASHHEAD_USE_FACE_CROP", "false").lower() == "true"
+        crop_ratio = float(os.getenv("FLASHHEAD_COMPOSITE_RATIO", "2.4"))
+        self._composite_spec = (
+            build_face_composite_spec(
+                portrait_path=self._portrait_path,
+                base_rgb=self._base_portrait_rgb,
+                crop_ratio=crop_ratio,
+            )
+            if (portrait_loaded and smart_composite and not raw_face_crop)
+            else None
+        )
+        self._active_portrait_input = (
+            self._composite_spec.crop_portrait_path if self._composite_spec is not None else self._portrait_path
+        )
+        self._model.prepare_portrait(self._active_portrait_input)
+
         self._idle_fallback = LoopPreviewRenderer(
             listen_video=listen_video,
             speak_video=listen_video,
@@ -401,6 +610,16 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             height=height,
             fps=fps,
         )
+        idle_mode = os.getenv("FLASHHEAD_IDLE_MODE", "auto").strip().lower()
+        first_idle = self._idle_fallback._listen_frames[0]
+        first_idle_rgb = np.frombuffer(first_idle, dtype=np.uint8).reshape((height, width, 3))
+        pose_diff = float(np.mean(np.abs(first_idle_rgb.astype(np.float32) - self._base_portrait_rgb.astype(np.float32))))
+        self._use_portrait_idle = portrait_loaded and (
+            idle_mode == "portrait"
+            or not self._idle_fallback.idle_is_calm
+            or pose_diff > 6.0
+        )
+
         self._audio_dq: deque[float] = deque(
             [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
         )
@@ -408,10 +627,12 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         self._init_session_queues(default_chunk)
 
     def next_idle_frame(self) -> bytes:
+        if self._use_portrait_idle:
+            return self._portrait_frame_bytes
         return self._idle_fallback.next_idle_frame()
 
     def _synthesize_block_frames(self, audio_block: np.ndarray) -> list[bytes]:
-        self._model.prepare_portrait(self._portrait_path)
+        self._model.prepare_portrait(self._active_portrait_input)
         self._audio_dq.extend(audio_block.tolist())
         audio_window = np.asarray(self._audio_dq, dtype=np.float32)
         embeds = self._model.get_audio_embedding(
@@ -425,13 +646,15 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         arr = frames.detach().cpu().numpy() if hasattr(frames, "detach") else np.asarray(frames)
         if arr.dtype != np.uint8:
             arr = np.clip(arr, 0, 255).astype(np.uint8)
+        if self._composite_spec is not None:
+            return [self._composite_spec.compose(frame) for frame in arr]
         return [_resize_rgb_array(frame, self.width, self.height) for frame in arr]
 
     def _on_utterance_flushed(self) -> None:
         self._audio_dq = deque(
             [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
         )
-        self._model.reset_motion(self._portrait_path)
+        self._model.reset_motion(self._active_portrait_input)
 
     def reset(self) -> None:
         super().reset()

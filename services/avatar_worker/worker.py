@@ -184,9 +184,10 @@ class LiveKitAvatarPublisher:
                 video_track,
                 rtc.TrackPublishOptions(
                     source=rtc.TrackSource.SOURCE_CAMERA,
+                    simulcast=False,
                     video_encoding=rtc.VideoEncoding(
                         max_framerate=self._renderer.fps,
-                        max_bitrate=1_800_000,
+                        max_bitrate=int(os.getenv("AVATAR_MAX_BITRATE", "3500000")),
                     ),
                 ),
             )

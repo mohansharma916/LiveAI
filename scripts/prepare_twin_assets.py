@@ -61,6 +61,222 @@ def _wav_rms(wav_path: Path) -> float:
     return float(np.sqrt(np.mean(samples**2))) if len(samples) else 0.0
 
 
+def _decode_video_frames_rgb(video_path: Path, width: int, height: int, *, max_frames: int = 250) -> np.ndarray:
+    """Decode up to max_frames from a normalized MP4 into a uint8 (N, H, W, 3) numpy array."""
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-vframes",
+        str(max_frames),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    frame_bytes = width * height * 3
+    if proc.returncode != 0 or len(proc.stdout) < frame_bytes:
+        return np.zeros((0, height, width, 3), dtype=np.uint8)
+    total = len(proc.stdout) // frame_bytes
+    arr = np.frombuffer(proc.stdout[: total * frame_bytes], dtype=np.uint8)
+    return arr.reshape((total, height, width, 3))
+
+
+def _extract_per_frame_audio_rms(input_video: Path, start_sec: float, fps: int, num_frames: int) -> np.ndarray:
+    """Return per-video-frame audio RMS [0.0, 1.0] starting at start_sec."""
+    sr = 16000
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-ss",
+        f"{start_sec:.3f}",
+        "-i",
+        str(input_video),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    if proc.returncode != 0 or not proc.stdout or num_frames <= 0:
+        return np.zeros(max(1, num_frames), dtype=np.float32)
+    samples = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    sp_frame = max(1, sr // fps)
+    rms = np.zeros(num_frames, dtype=np.float32)
+    for idx in range(num_frames):
+        chunk = samples[idx * sp_frame : (idx + 1) * sp_frame]
+        if len(chunk):
+            rms[idx] = float(np.sqrt(np.mean(chunk**2)))
+    return rms
+
+
+def _frame_sharpness_and_mouth_motion(frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-frame gradient sharpness and lower-center mouth ROI L1 frame delta."""
+    n, h, w, _ = frames.shape
+    gray = frames.mean(axis=3, dtype=np.float32)
+    dx = np.abs(gray[:, :, 1:] - gray[:, :, :-1])
+    dy = np.abs(gray[:, 1:, :] - gray[:, :-1, :])
+    sharpness = dx.mean(axis=(1, 2)) + dy.mean(axis=(1, 2))
+
+    y1, y2 = int(h * 0.48), max(int(h * 0.80), int(h * 0.48) + 1)
+    x1, x2 = int(w * 0.30), max(int(w * 0.70), int(w * 0.30) + 1)
+    roi = gray[:, y1:y2, x1:x2]
+    motion = np.zeros(n, dtype=np.float32)
+    if n > 1:
+        diffs = np.mean(np.abs(roi[1:] - roi[:-1]), axis=(1, 2))
+        motion[0] = diffs[0]
+        motion[-1] = diffs[-1]
+        if n > 2:
+            motion[1:-1] = 0.5 * (diffs[:-1] + diffs[1:])
+    return sharpness, motion
+
+
+def _select_portrait_and_calm_listen_loop(
+    *,
+    input_video: Path,
+    speech_end: float,
+    consent_mp4: Path,
+    speak_mp4: Path,
+    listen_mp4: Path,
+    portrait_png: Path,
+    fps: int,
+    width: int,
+    height: int,
+) -> None:
+    """Select the sharpest calm closed-mouth portrait and ensure listen_loop has zero talking lips."""
+    listen_frames = _decode_video_frames_rgb(listen_mp4, width, height, max_frames=fps * 12)
+    best_source: Path | None = None
+    best_frame_idx = 0
+    best_score = -1e9
+    calm_run: tuple[int, int] | None = None
+
+    if len(listen_frames) > 0:
+        sharpness, mouth_motion = _frame_sharpness_and_mouth_motion(listen_frames)
+        aud_rms = _extract_per_frame_audio_rms(input_video, speech_end, fps, len(listen_frames))
+        # Find longest contiguous run where both audio is quiet and mouth stays calm.
+        is_calm = (aud_rms <= 0.015) & (mouth_motion <= 1.6)
+        run_start = -1
+        best_len = 0
+        for idx, ok in enumerate(is_calm):
+            if ok and run_start < 0:
+                run_start = idx
+            elif not ok and run_start >= 0:
+                if idx - run_start > best_len:
+                    best_len = idx - run_start
+                    calm_run = (run_start, idx - 1)
+                run_start = -1
+        if run_start >= 0 and (len(is_calm) - run_start) > best_len:
+            best_len = len(is_calm) - run_start
+            calm_run = (run_start, len(is_calm) - 1)
+        if best_len < max(12, fps // 2):
+            calm_run = None
+
+        candidates = range(calm_run[0], calm_run[1] + 1) if calm_run else range(len(listen_frames))
+        for idx in candidates:
+            score = float(sharpness[idx]) - 15.0 * float(mouth_motion[idx]) - 200.0 * float(aud_rms[idx])
+            if score > best_score:
+                best_score = score
+                best_source = listen_mp4
+                best_frame_idx = idx
+
+    # Also inspect speaking/consent pauses if listen tail lacked a true calm frame.
+    if calm_run is None:
+        for extra_mp4 in (speak_mp4, consent_mp4):
+            extra_frames = _decode_video_frames_rgb(extra_mp4, width, height, max_frames=fps * 10)
+            if len(extra_frames) == 0:
+                continue
+            sharpness, mouth_motion = _frame_sharpness_and_mouth_motion(extra_frames)
+            for idx in range(len(extra_frames)):
+                # Only switch away from listen_mp4 when frame is genuinely still and sharper.
+                if mouth_motion[idx] <= 1.2:
+                    score = float(sharpness[idx]) - 15.0 * float(mouth_motion[idx])
+                    if score > best_score:
+                        best_score = score
+                        best_source = extra_mp4
+                        best_frame_idx = idx
+
+    if best_source is not None:
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(best_source),
+                "-vf",
+                f"select='eq(n\\,{best_frame_idx})'",
+                "-vsync",
+                "vfr",
+                "-frames:v",
+                "1",
+                str(portrait_png),
+            ]
+        )
+    else:
+        _run(["ffmpeg", "-y", "-ss", "0.2", "-i", str(listen_mp4), "-frames:v", "1", str(portrait_png)])
+
+    if calm_run is not None and len(listen_frames) > 0:
+        start_idx, end_idx = calm_run
+        if start_idx > 0 or end_idx < len(listen_frames) - 1:
+            trimmed = listen_mp4.with_suffix(".calm.mp4")
+            _run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(listen_mp4),
+                    "-vf",
+                    f"trim=start_frame={start_idx}:end_frame={end_idx + 1},setpts=PTS-STARTPTS",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "16",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(trimmed),
+                ]
+            )
+            trimmed.replace(listen_mp4)
+    elif portrait_png.exists():
+        # Tail contained talking lips; synthesize a clean closed-mouth idle loop from twin_portrait.png.
+        rebuilt = listen_mp4.with_suffix(".calm.mp4")
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(portrait_png),
+                "-t",
+                "2.0",
+                "-r",
+                str(fps),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "16",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                str(rebuilt),
+            ]
+        )
+        rebuilt.replace(listen_mp4)
+
+
 def extract_consent_audio_wav(input_video: Path, consent_end: float, out_wav: Path) -> Path:
     """Extract loudness-normalized 16 kHz mono WAV of spoken consent for STT verification."""
     raw_wav = out_wav.with_suffix(".raw.wav")
@@ -338,6 +554,10 @@ def prepare_twin_assets(
             scale_filter,
             "-c:v",
             "libx264",
+            "-crf",
+            "16",
+            "-preset",
+            "veryfast",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -362,6 +582,10 @@ def prepare_twin_assets(
             "-an",
             "-c:v",
             "libx264",
+            "-crf",
+            "16",
+            "-preset",
+            "veryfast",
             "-pix_fmt",
             "yuv420p",
             str(speak_mp4),
@@ -382,25 +606,27 @@ def prepare_twin_assets(
             "-an",
             "-c:v",
             "libx264",
+            "-crf",
+            "16",
+            "-preset",
+            "veryfast",
             "-pix_fmt",
             "yuv420p",
             str(listen_mp4),
         ]
     )
 
-    # 4. Extract crisp neutral keyframe from the start of the listening segment.
-    _run(
-        [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            "0.2",
-            "-i",
-            str(listen_mp4),
-            "-frames:v",
-            "1",
-            str(portrait_png),
-        ]
+    # 4. Select sharpest calm closed-mouth portrait & strip any talking frames from listen loop.
+    _select_portrait_and_calm_listen_loop(
+        input_video=input_video,
+        speech_end=speech_end,
+        consent_mp4=consent_mp4,
+        speak_mp4=speak_mp4,
+        listen_mp4=listen_mp4,
+        portrait_png=portrait_png,
+        fps=fps,
+        width=width,
+        height=height,
     )
 
     # 5. Extract 24 kHz mono PCM WAV with light high-pass filter & loudness norm for TTS cloning.

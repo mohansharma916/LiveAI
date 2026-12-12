@@ -237,6 +237,7 @@ def _generate_chatterbox_multilingual_pcm(
     cfg_weight = float(os.getenv("CHATTERBOX_CFG_WEIGHT", "0.35"))
     exaggeration = float(os.getenv("CHATTERBOX_EXAGGERATION", "0.60"))
     temperature = float(os.getenv("CHATTERBOX_TEMPERATURE", "0.75"))
+    rep_penalty = float(os.getenv("CHATTERBOX_REP_PENALTY", "1.4"))
     segments = _split_script_segments(text, default_lang=default_lang)
     if not segments:
         return
@@ -246,17 +247,18 @@ def _generate_chatterbox_multilingual_pcm(
     lock: threading.Lock = _STATE["lock"]  # type: ignore[assignment]
     samples_per_chunk = int(sample_rate * 0.04)
 
-    with lock:
-        if _STATE.get("cond_key") != cond_key:
-            effective_ref, temp_ref = _ensure_min_duration_wav(ref_path)
-            try:
-                engine.prepare_conditionals(str(effective_ref), exaggeration=exaggeration)  # type: ignore[attr-defined]
-            finally:
-                if temp_ref is not None:
-                    temp_ref.unlink(missing_ok=True)
-            _STATE["cond_key"] = cond_key
+    for lang_id, seg_text in segments:
+        # Never hold the model lock across `yield` inside StreamingResponse.
+        with lock:
+            if _STATE.get("cond_key") != cond_key:
+                effective_ref, temp_ref = _ensure_min_duration_wav(ref_path)
+                try:
+                    engine.prepare_conditionals(str(effective_ref), exaggeration=exaggeration)  # type: ignore[attr-defined]
+                finally:
+                    if temp_ref is not None:
+                        temp_ref.unlink(missing_ok=True)
+                _STATE["cond_key"] = cond_key
 
-        for lang_id, seg_text in segments:
             wav = engine.generate(  # type: ignore[attr-defined]
                 seg_text,
                 language_id=lang_id,
@@ -264,10 +266,12 @@ def _generate_chatterbox_multilingual_pcm(
                 exaggeration=exaggeration,
                 cfg_weight=cfg_weight,
                 temperature=temperature,
+                repetition_penalty=rep_penalty,
             )
             pcm = (wav.squeeze(0).clamp(-1.0, 1.0).cpu().numpy() * 32767.0).astype("<i2")
-            for idx in range(0, len(pcm), samples_per_chunk):
-                yield pcm[idx : idx + samples_per_chunk].tobytes()
+
+        for idx in range(0, len(pcm), samples_per_chunk):
+            yield pcm[idx : idx + samples_per_chunk].tobytes()
 
 
 @app.post("/v1/tts/stream")

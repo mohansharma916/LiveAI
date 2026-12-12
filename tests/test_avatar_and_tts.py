@@ -318,3 +318,108 @@ def test_flashhead_consume_step_batches_and_resets_motion(tmp_path: Path) -> Non
     assert len(batch) == 5
     assert all(pcm == slice_pcm and rgb[0] == 77 for rgb, pcm in batch)
     assert model.resets >= 1
+
+
+def test_select_calm_idle_frames_filters_mouth_motion() -> None:
+    from services.avatar_worker.engines import _select_calm_idle_frames
+
+    w, h = 40, 40
+    # 4 talking frames (big delta inside lower-center ROI) followed by 12 calm frames
+    talking = []
+    for k in range(4):
+        arr = np.full((h, w, 3), 20, dtype=np.uint8)
+        arr[20:32, 12:28] = 200 if k % 2 == 0 else 20
+        talking.append(arr.tobytes())
+    calm_base = np.full((h, w, 3), 20, dtype=np.uint8)
+    calm = [calm_base.tobytes() for _ in range(12)]
+
+    selected, is_calm = _select_calm_idle_frames(talking + calm, w, h, mouth_diff_threshold=2.0)
+    assert is_calm is True
+    assert len(selected) == 12
+    assert all(frame == calm[0] for frame in selected)
+
+    # All-talking clip freezes on the single calmest frame instead of flapping lips
+    frozen, calm_flag = _select_calm_idle_frames(talking, w, h, mouth_diff_threshold=2.0)
+    assert calm_flag is False
+    assert len(frozen) == 1
+
+
+def test_face_composite_preserves_crisp_background(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from services.avatar_worker.engines import build_face_composite_spec
+
+    base_rgb = np.full((720, 720, 3), 30, dtype=np.uint8)
+    # Textured border that must stay verbatim outside crop
+    base_rgb[:20, :20] = 210
+    portrait = tmp_path / "portrait.png"
+    Image.fromarray(base_rgb, mode="RGB").save(portrait)
+
+    def _fake_detector(_img: np.ndarray):
+        return ([[0.35, 0.28, 0.65, 0.68]], [0.99])
+
+    spec = build_face_composite_spec(
+        portrait_path=portrait,
+        base_rgb=base_rgb,
+        crop_ratio=2.0,
+        face_detector=_fake_detector,
+    )
+    assert spec is not None
+    assert spec.crop_portrait_path.exists()
+
+    gen = np.full((512, 512, 3), 180, dtype=np.uint8)
+    out = np.frombuffer(spec.compose(gen), dtype=np.uint8).reshape((720, 720, 3))
+    # Untouched crisp top-left background
+    assert np.array_equal(out[:20, :20], base_rgb[:20, :20])
+    # Animated center inside inner ellipse receives generated pixel values
+    cy = (spec.crop_box[1] + spec.crop_box[3]) // 2
+    cx = (spec.crop_box[0] + spec.crop_box[2]) // 2
+    assert int(out[cy, cx, 0]) == 180
+
+
+def test_chatterbox_multilingual_releases_lock_before_yielding(tmp_path: Path) -> None:
+    import wave
+
+    from services.tts_server.app import _STATE, _generate_chatterbox_multilingual_pcm
+
+    ref = tmp_path / "ref.wav"
+    with wave.open(str(ref), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * (24000 * 6))
+
+    lock = _STATE["lock"]
+    assert isinstance(lock, type(_STATE["lock"]))
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def squeeze(self, _dim: int) -> _FakeTensor:
+            return _FakeTensor(self._arr.squeeze(0))
+
+        def clamp(self, lo: float, hi: float) -> _FakeTensor:
+            return _FakeTensor(np.clip(self._arr, lo, hi))
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeEngine:
+        def prepare_conditionals(self, *_a, **_kw) -> None:
+            assert lock.locked()
+
+        def generate(self, *_a, repetition_penalty: float = 0.0, **_kw):
+            assert lock.locked()
+            assert repetition_penalty > 0.0
+            return _FakeTensor(np.full((1, 2400), 0.25, dtype=np.float32))
+
+    stream = _generate_chatterbox_multilingual_pcm(_FakeEngine(), "Hello there.", ref, 24000)
+    first_chunk = next(stream)
+    assert len(first_chunk) > 0
+    # Crucial: yielding must NEVER hold the model lock (would deadlock StreamingResponse on slow clients)
+    assert not lock.locked()
+    list(stream)
