@@ -20,6 +20,7 @@ class LocalCloningTTS(tts.TTS):
         base_url: str,
         voice_ref_path: str,
         sample_rate: int = 24000,
+        prompt_text: str | None = None,
     ) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
@@ -28,6 +29,7 @@ class LocalCloningTTS(tts.TTS):
         )
         self._base_url = base_url.rstrip("/")
         self._voice_ref_path = voice_ref_path
+        self._prompt_text = prompt_text.strip() if prompt_text else None
         self._http_client: httpx.AsyncClient | None = None
 
     def get_http_client(self) -> httpx.AsyncClient:
@@ -62,9 +64,16 @@ async def _stream_sentence_pcm(
     voice_ref_path: str,
     sample_rate: int,
     emitter: tts.AudioEmitter,
+    prompt_text: str | None = None,
 ) -> None:
     """Stream PCM chunks for a single phrase into LiveKit's AudioEmitter."""
-    payload = {"text": text, "voice_ref_path": voice_ref_path, "sample_rate": sample_rate}
+    payload: dict[str, object] = {
+        "text": text,
+        "voice_ref_path": voice_ref_path,
+        "sample_rate": sample_rate,
+    }
+    if prompt_text:
+        payload["prompt_text"] = prompt_text
     async with client.stream("POST", f"{url}/v1/tts/stream", json=payload, timeout=30.0) as resp:
         resp.raise_for_status()
         async for chunk in resp.aiter_bytes(chunk_size=3840):
@@ -96,5 +105,6 @@ class _LocalChunkedStream(tts.ChunkedStream):
             self._plugin._voice_ref_path,
             self._plugin.sample_rate,
             output_emitter,
+            prompt_text=self._plugin._prompt_text,
         )
         output_emitter.flush()

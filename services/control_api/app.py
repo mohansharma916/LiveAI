@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import asdict
@@ -105,9 +106,11 @@ class JoinMeetingRequest(BaseModel):
 def _resolve_split_times(
     duration: float, consent_end: float | None, speech_end: float | None
 ) -> tuple[float, float]:
-    """Use explicit 15s/75s splits for >=80s recordings, or proportional splits for short demos."""
+    """Use explicit splits (safely clamped within real container duration) or proportional splits."""
     if consent_end is not None and speech_end is not None:
-        return consent_end, speech_end
+        safe_c = round(min(max(1.0, consent_end), max(1.5, duration - 2.2)), 2)
+        safe_s = round(min(max(safe_c + 1.0, speech_end), max(safe_c + 1.0, duration - 1.0)), 2)
+        return safe_c, safe_s
     if duration >= 80.0:
         return 15.0, 75.0
     if duration < 5.0:
@@ -115,6 +118,62 @@ def _resolve_split_times(
     c_end = round(min(15.0, duration * 0.4), 2)
     s_end = round(min(duration - 1.2, max(c_end + 1.0, duration * 0.72)), 2)
     return c_end, s_end
+
+
+def _stitch_phase_clips(
+    clip_paths: list[tuple[Path, bool]],
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+) -> Path:
+    """Concatenate multi-step recorded phase clips into one uniform MP4 with audio."""
+    cmd = ["ffmpeg", "-y"]
+    filters: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, (clip_path, has_audio) in enumerate(clip_paths):
+        cmd.extend(["-i", str(clip_path)])
+        filters.append(
+            f"[{idx}:v]fps={fps},scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1[v{idx}]"
+        )
+        if has_audio:
+            filters.append(f"[{idx}:a]aresample=24000,aformat=channel_layouts=mono[a{idx}]")
+        else:
+            dur, _ = probe_video(clip_path)
+            filters.append(
+                f"anullsrc=channel_layout=mono:sample_rate=24000:d={dur:.3f}[a{idx}]"
+            )
+        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+    n = len(clip_paths)
+    filters.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[outv][outa]")
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            "[outv]",
+            "-map",
+            "[outa]",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "16",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(out_path),
+        ]
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed stitching recorded phases: {proc.stderr[-500:]}")
+    return out_path
 
 
 async def _probe_http(url: str) -> str:
@@ -205,10 +264,13 @@ async def onboard_twin(
     actor: Annotated[str, Depends(require_control_auth)],
     subject_name: Annotated[str, Form()],
     video: Annotated[UploadFile, File()],
+    speech_video: Annotated[UploadFile | None, File()] = None,
+    pose_video: Annotated[UploadFile | None, File()] = None,
     consent_end: Annotated[float | None, Form()] = None,
     speech_end: Annotated[float | None, Form()] = None,
+    hindi_start: Annotated[float | None, Form()] = None,
 ) -> dict[str, object]:
-    """Preprocess an uploaded or browser-recorded consent video after verifying spoken consent."""
+    """Preprocess an uploaded or browser-recorded consent video (single or per-phase) after verification."""
     settings = load_settings()
     twin_id = sanitize_twin_id(subject_name)
     out_dir = settings.twins_dir / twin_id
@@ -218,21 +280,66 @@ async def onboard_twin(
             detail=f"Twin '{twin_id}' already exists; choose a new display name.",
         )
 
-    suffix = Path(video.filename or "recording.webm").suffix or ".webm"
-
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix="liveai_onboard_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
         raw_bytes = await video.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
-        tmp.write(raw_bytes)
-        tmp.flush()
-        raw_path = Path(tmp.name)
+        suffix = Path(video.filename or "recording.webm").suffix or ".webm"
+        primary_path = tmp_dir / f"phase1{suffix}"
+        primary_path.write_bytes(raw_bytes)
+
+        speech_bytes = await speech_video.read() if speech_video is not None else b""
+        pose_bytes = await pose_video.read() if pose_video is not None else b""
 
         try:
+            raw_path = primary_path
+            h_start = hindi_start
+            if speech_bytes or pose_bytes:
+                d_primary, a_primary = await asyncio.to_thread(probe_video, primary_path)
+                if not a_primary:
+                    raise ValueError("Phase 1 recording must contain your spoken consent audio.")
+                clips: list[tuple[Path, bool]] = [(primary_path, a_primary)]
+
+                if speech_bytes:
+                    sp_suf = Path(speech_video.filename or "speech.webm").suffix or ".webm"  # type: ignore[union-attr]
+                    sp_path = tmp_dir / f"phase2{sp_suf}"
+                    sp_path.write_bytes(speech_bytes)
+                    d_sp, a_sp = await asyncio.to_thread(probe_video, sp_path)
+                    clips.append((sp_path, a_sp))
+                    consent_end = round(d_primary, 2)
+                    speech_end = round(d_primary + d_sp, 2)
+                    if h_start is None and d_sp >= 8.0:
+                        h_start = round(d_primary + d_sp * 0.5, 2)
+                else:
+                    if consent_end is None:
+                        consent_end = round(min(15.0, d_primary * 0.4), 2)
+                    speech_end = round(d_primary, 2)
+                    if h_start is None and (speech_end - consent_end) >= 8.0:
+                        h_start = round(consent_end + (speech_end - consent_end) * 0.5, 2)
+
+                if pose_bytes:
+                    ps_suf = Path(pose_video.filename or "pose.webm").suffix or ".webm"  # type: ignore[union-attr]
+                    ps_path = tmp_dir / f"phase3{ps_suf}"
+                    ps_path.write_bytes(pose_bytes)
+                    _, a_ps = await asyncio.to_thread(probe_video, ps_path)
+                    clips.append((ps_path, a_ps))
+
+                raw_path = await asyncio.to_thread(
+                    _stitch_phase_clips,
+                    clips,
+                    tmp_dir / "stitched.mp4",
+                    width=settings.avatar_width,
+                    height=settings.avatar_height,
+                    fps=settings.avatar_fps,
+                )
+
             duration, has_audio = await asyncio.to_thread(probe_video, raw_path)
             if not has_audio:
                 raise ValueError("Uploaded video must contain a spoken audio track.")
             c_end, s_end = _resolve_split_times(duration, consent_end, speech_end)
+            if h_start is None and (s_end - c_end) >= 10.0:
+                h_start = round(c_end + (s_end - c_end) * 0.5, 2)
 
             transcript = ""
             consent_verified = False
@@ -254,6 +361,7 @@ async def onboard_twin(
                 subject_name=subject_name.strip(),
                 consent_end=c_end,
                 speech_end=s_end,
+                hindi_start=h_start,
                 fps=settings.avatar_fps,
                 width=settings.avatar_width,
                 height=settings.avatar_height,
@@ -262,8 +370,10 @@ async def onboard_twin(
                 uploaded_by=actor,
             )
         except httpx.HTTPError as exc:
+            logger.exception("Consent STT request failed for %s", twin_id)
             raise HTTPException(status_code=502, detail=f"Consent STT failed: {exc}") from exc
         except (ValueError, RuntimeError, OSError, KeyError, json.JSONDecodeError) as exc:
+            logger.warning("Twin onboarding failed for %s: %s", twin_id, exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     result = asdict(manifest)

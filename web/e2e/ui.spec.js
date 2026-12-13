@@ -156,3 +156,25 @@ test('Twin Studio plays back the clip and resets when reopened', async ({ page }
   await expect(page.locator('#clip-summary-banner')).toBeHidden();
   await expect(page.locator('#twin-upload-status')).toHaveText('');
 });
+
+test('Twin Studio Phase 2 includes Hindi prompt and Phase 3 has its own Record Pose action', async ({ page }) => {
+  await page.goto('/');
+  await page.click('#open-twin-studio');
+  await page.fill('#twin-subject-name', 'Rohan');
+
+  await page.click('[data-phase="1"]');
+  await expect(page.locator('#teleprompter-script')).toContainText('नमस्ते');
+  await expect(page.locator('#record-phase-btn')).toBeVisible();
+  await expect(page.locator('#record-phase-btn')).toContainText('Record Phase 2');
+
+  await page.click('[data-phase="2"]');
+  await expect(page.locator('#record-phase-btn')).toBeVisible();
+  await expect(page.locator('#record-phase-btn')).toHaveText('Record Phase 3 (Pose Video)');
+
+  await page.click('#record-phase-btn');
+  await expect(page.locator('#stop-rec-btn')).toBeEnabled();
+  await page.waitForTimeout(700);
+  await page.click('#stop-rec-btn');
+  await expect(page.locator('[data-phase="2"]')).toHaveClass(/is-done/);
+  await expect(page.locator('#twin-upload-status')).toContainText('Phase 3 clip saved');
+});

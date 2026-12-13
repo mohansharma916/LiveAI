@@ -20,6 +20,7 @@ class TwinProfile:
     speak_video: Path
     portrait_path: Path
     voice_wav: Path
+    voice_prompt_text: str | None = None
 
 
 def sanitize_twin_id(twin_id: str | None) -> str:
@@ -41,6 +42,7 @@ def resolve_twin_profile(settings: Settings, twin_id: str | None = None) -> Twin
     speak_video = settings.avatar_speak_video
     portrait_path = settings.avatar_portrait_path
     voice_wav = settings.twin_voice_ref_path
+    voice_prompt_text: str | None = None
 
     if manifest_path.exists():
         try:
@@ -51,6 +53,8 @@ def resolve_twin_profile(settings: Settings, twin_id: str | None = None) -> Twin
             speak_video = Path(files.get("speak_video", speak_video))
             portrait_path = Path(files.get("portrait", portrait_path))
             voice_wav = Path(files.get("voice_wav", voice_wav))
+            transcript = str(data.get("consent_transcript") or "").strip()
+            voice_prompt_text = transcript or None
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -61,4 +65,5 @@ def resolve_twin_profile(settings: Settings, twin_id: str | None = None) -> Twin
         speak_video=speak_video,
         portrait_path=portrait_path,
         voice_wav=voice_wav,
+        voice_prompt_text=voice_prompt_text,
     )

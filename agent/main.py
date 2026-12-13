@@ -302,6 +302,7 @@ async def entrypoint(ctx: JobContext) -> None:
         base_url=settings.tts_server_url,
         voice_ref_path=str(twin_profile.voice_wav),
         sample_rate=settings.tts_sample_rate,
+        prompt_text=twin_profile.voice_prompt_text,
     )
 
     uses_flux_stt = (
@@ -329,7 +330,7 @@ async def entrypoint(ctx: JobContext) -> None:
     ).rstrip("/")
     room_encoded = quote(ctx.room.name, safe="")
 
-    prebuffer_map = {"flashhead": 1.15, "musetalk": 0.25}
+    prebuffer_map = {"flashhead": 0.96, "musetalk": 0.16}
     avatar_output = AvatarAudioOutput(
         worker_ws_url=f"{avatar_ws_base}/ws/{room_encoded}",
         sample_rate=settings.tts_sample_rate,

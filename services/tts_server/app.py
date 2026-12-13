@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import wave
+from array import array
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +31,7 @@ _STATE: dict[str, object] = {
     "sample_rate": 24000,
     "lock": threading.Lock(),
     "cond_key": None,
+    "cond_cache": {},
 }
 _TAG_RE = re.compile(r"\[(chuckle|sigh|laugh)\]", re.IGNORECASE)
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
@@ -41,6 +43,7 @@ class SynthesizeRequest(BaseModel):
     text: str = Field(..., min_length=1)
     voice_ref_path: str | None = None
     sample_rate: int = 24000
+    prompt_text: str | None = None
 
 
 def _pcm16_from_float(samples: list[float]) -> bytes:
@@ -177,7 +180,7 @@ def health() -> dict[str, object]:
 
 
 def _ensure_min_duration_wav(ref_path: Path, min_seconds: float = 5.5) -> tuple[Path, Path | None]:
-    """Repeat short reference WAVs so Chatterbox-Turbo's >5.0s conditioning check always passes."""
+    """Repeat short reference WAVs smoothly with edge tapers and short pauses to pass >5.0s checks."""
     try:
         with wave.open(str(ref_path), "rb") as wf:
             rate = wf.getframerate()
@@ -190,28 +193,64 @@ def _ensure_min_duration_wav(ref_path: Path, min_seconds: float = 5.5) -> tuple[
         return ref_path, None
 
     repeats = max(2, math.ceil((min_seconds * rate) / nframes))
+    if params.sampwidth == 2 and nframes > 8:
+        channels = max(1, params.nchannels)
+        samples = array("h")
+        samples.frombytes(raw_frames)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        fade_frames = min(nframes // 8, int(rate * 0.015))
+        if fade_frames > 0:
+            for i in range(fade_frames):
+                in_gain = i / fade_frames
+                out_gain = (fade_frames - 1 - i) / fade_frames
+                head_base = i * channels
+                tail_base = (nframes - fade_frames + i) * channels
+                for ch in range(channels):
+                    samples[head_base + ch] = int(samples[head_base + ch] * in_gain)
+                    samples[tail_base + ch] = int(samples[tail_base + ch] * out_gain)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        tapered = samples.tobytes()
+        gap_frames = int(rate * 0.04)
+        gap_bytes = b"\x00" * (gap_frames * channels * 2)
+        payload = gap_bytes.join([tapered] * repeats)
+    else:
+        payload = raw_frames * repeats
+
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp_path = Path(tmp.name)
     with wave.open(str(tmp_path), "wb") as wf_out:
         wf_out.setparams(params)
-        wf_out.writeframes(raw_frames * repeats)
+        wf_out.writeframes(payload)
     return tmp_path, tmp_path
 
 
 def _split_script_segments(text: str, default_lang: str = "en") -> list[tuple[str, str]]:
-    """Group mixed Devanagari/Latin text into language-consistent synthesis spans."""
+    """Group mixed Devanagari/Latin text cleanly while avoiding choppy single-word loanword splits."""
     cleaned = _TAG_RE.sub("", text).strip()
     if not cleaned:
         return []
     tokens = re.findall(r"\S+", cleaned)
+    has_devanagari = any(_DEVANAGARI_RE.search(t) for t in tokens)
     segments: list[tuple[str, str]] = []
     cur_lang: str | None = None
     cur_words: list[str] = []
-    for tok in tokens:
+
+    for idx, tok in enumerate(tokens):
         if _DEVANAGARI_RE.search(tok):
             tok_lang = "hi"
         elif re.search(r"[A-Za-z]", tok):
-            tok_lang = default_lang
+            # Keep isolated 1-2 Latin loanwords inline inside a Devanagari sentence without switching accent.
+            if (
+                has_devanagari
+                and cur_lang == "hi"
+                and not re.search(r"[.!?]$", tok)
+                and any(_DEVANAGARI_RE.search(nxt) for nxt in tokens[idx + 1 : idx + 3])
+            ):
+                tok_lang = "hi"
+            else:
+                tok_lang = default_lang
         else:
             tok_lang = cur_lang or default_lang
         if cur_lang is None or tok_lang == cur_lang:
@@ -226,45 +265,80 @@ def _split_script_segments(text: str, default_lang: str = "en") -> list[tuple[st
     return segments
 
 
+def _resolve_hindi_ref_path(ref_path: Path) -> tuple[Path, bool]:
+    """Prefer dedicated native Hindi reference WAV beside twin_voice_24k.wav when available."""
+    hi_candidate = ref_path.parent / "twin_voice_hi_24k.wav"
+    if hi_candidate.is_file() and hi_candidate.stat().st_size > 8192:
+        return hi_candidate, True
+    return ref_path, False
+
+
+def _normalize_for_chatterbox(text: str, lang_id: str) -> str:
+    """Clean Devanagari danda punctuation before Chatterbox punc_norm prevents double periods."""
+    if lang_id == "hi":
+        cleaned = re.sub(r"।+\s*$", ".", text.strip())
+        return cleaned.replace("।", ",")
+    return text
+
+
 def _generate_chatterbox_multilingual_pcm(
     engine: object,
     text: str,
     ref_path: Path,
     sample_rate: int,
 ) -> Iterator[bytes]:
-    """Synthesize multilingual Hindi/English PCM while caching speaker conditionals per twin WAV."""
+    """Synthesize multilingual Hindi/English PCM cleanly with accent-safe CFG and zero-stutter defaults."""
     default_lang = os.getenv("CHATTERBOX_DEFAULT_LANG", "en").strip().lower() or "en"
-    cfg_weight = float(os.getenv("CHATTERBOX_CFG_WEIGHT", "0.35"))
-    exaggeration = float(os.getenv("CHATTERBOX_EXAGGERATION", "0.60"))
-    temperature = float(os.getenv("CHATTERBOX_TEMPERATURE", "0.75"))
-    rep_penalty = float(os.getenv("CHATTERBOX_REP_PENALTY", "1.4"))
+    en_cfg_weight = float(os.getenv("CHATTERBOX_CFG_WEIGHT", "0.25"))
+    hi_cfg_weight = float(os.getenv("CHATTERBOX_HI_CFG_WEIGHT", "0.25"))
+    cross_cfg_weight = float(os.getenv("CHATTERBOX_CROSS_LINGUAL_CFG_WEIGHT", "0.0"))
+    exaggeration = float(os.getenv("CHATTERBOX_EXAGGERATION", "0.55"))
+    temperature = float(os.getenv("CHATTERBOX_TEMPERATURE", "0.70"))
+    rep_penalty = float(os.getenv("CHATTERBOX_REP_PENALTY", "2.0"))
     segments = _split_script_segments(text, default_lang=default_lang)
     if not segments:
         return
 
-    stat = ref_path.stat()
-    cond_key = (str(ref_path.resolve()), stat.st_mtime_ns, exaggeration)
     lock: threading.Lock = _STATE["lock"]  # type: ignore[assignment]
+    cond_cache = _STATE.setdefault("cond_cache", {})
     samples_per_chunk = int(sample_rate * 0.04)
 
     for lang_id, seg_text in segments:
+        if lang_id == "hi":
+            seg_ref, has_native_hi = _resolve_hindi_ref_path(ref_path)
+            seg_cfg = hi_cfg_weight if has_native_hi else cross_cfg_weight
+        else:
+            seg_ref = ref_path
+            seg_cfg = en_cfg_weight
+
+        stat = seg_ref.stat()
+        cond_key = (str(seg_ref.resolve()), stat.st_mtime_ns, exaggeration)
+        spoken_text = _normalize_for_chatterbox(seg_text, lang_id)
+
         # Never hold the model lock across `yield` inside StreamingResponse.
         with lock:
-            if _STATE.get("cond_key") != cond_key:
-                effective_ref, temp_ref = _ensure_min_duration_wav(ref_path)
+            if isinstance(cond_cache, dict) and cond_key in cond_cache and hasattr(engine, "conds"):
+                engine.conds = cond_cache[cond_key]  # type: ignore[attr-defined]
+                _STATE["cond_key"] = cond_key
+            elif _STATE.get("cond_key") != cond_key:
+                effective_ref, temp_ref = _ensure_min_duration_wav(seg_ref)
                 try:
                     engine.prepare_conditionals(str(effective_ref), exaggeration=exaggeration)  # type: ignore[attr-defined]
                 finally:
                     if temp_ref is not None:
                         temp_ref.unlink(missing_ok=True)
                 _STATE["cond_key"] = cond_key
+                if isinstance(cond_cache, dict) and hasattr(engine, "conds"):
+                    if len(cond_cache) > 8:
+                        cond_cache.clear()
+                    cond_cache[cond_key] = engine.conds
 
             wav = engine.generate(  # type: ignore[attr-defined]
-                seg_text,
+                spoken_text,
                 language_id=lang_id,
                 audio_prompt_path=None,
                 exaggeration=exaggeration,
-                cfg_weight=cfg_weight,
+                cfg_weight=seg_cfg,
                 temperature=temperature,
                 repetition_penalty=rep_penalty,
             )
@@ -295,7 +369,7 @@ def tts_stream(req: SynthesizeRequest) -> StreamingResponse:
 
     def _generate_chunks() -> Iterator[bytes]:
         if mode == "cosyvoice":
-            prompt_text = os.getenv(
+            prompt_text = (req.prompt_text or "").strip() or os.getenv(
                 "COSYVOICE_PROMPT_TEXT", "Hello, this is my natural conversational voice."
             )
             for out in engine.inference_zero_shot(  # type: ignore[attr-defined]

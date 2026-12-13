@@ -499,6 +499,15 @@ dialog::backdrop {
   color: var(--success);
 }
 
+.phase-pill.is-done .phase-num::after {
+  content: '✓';
+  font-size: 0.72rem;
+}
+
+.phase-pill.is-done .phase-num {
+  font-size: 0;
+}
+
 .phase-num {
   display: inline-grid;
   place-items: center;
@@ -531,6 +540,8 @@ dialog::backdrop {
 .teleprompter-script {
   margin: 0;
   font-size: 0.95rem;
+  line-height: 1.5;
+  white-space: pre-line;
   padding: 0.65rem 0.75rem;
   border-radius: 0.5rem;
   background: var(--surface);

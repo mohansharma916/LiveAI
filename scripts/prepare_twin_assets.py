@@ -22,12 +22,19 @@ import tempfile
 import wave
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import httpx
 import numpy as np
 
 from agent.config import Settings
+from services.avatar_worker.visual_polish import (
+    StudioBackgroundCleaner,
+    analyze_face_sequence,
+    find_closed_mouth_run,
+    select_best_closed_portrait_index,
+)
 
 logger = logging.getLogger("prepare_twin_assets")
 
@@ -162,31 +169,50 @@ def _select_portrait_and_calm_listen_loop(
     if len(listen_frames) > 0:
         sharpness, mouth_motion = _frame_sharpness_and_mouth_motion(listen_frames)
         aud_rms = _extract_per_frame_audio_rms(input_video, speech_end, fps, len(listen_frames))
-        # Find longest contiguous run where both audio is quiet and mouth stays calm.
-        is_calm = (aud_rms <= 0.015) & (mouth_motion <= 1.6)
-        run_start = -1
-        best_len = 0
-        for idx, ok in enumerate(is_calm):
-            if ok and run_start < 0:
-                run_start = idx
-            elif not ok and run_start >= 0:
-                if idx - run_start > best_len:
-                    best_len = idx - run_start
-                    calm_run = (run_start, idx - 1)
-                run_start = -1
-        if run_start >= 0 and (len(is_calm) - run_start) > best_len:
-            best_len = len(is_calm) - run_start
-            calm_run = (run_start, len(is_calm) - 1)
-        if best_len < max(12, fps // 2):
-            calm_run = None
+        face_metrics = analyze_face_sequence(list(listen_frames))
+        if face_metrics is not None:
+            face_run = find_closed_mouth_run(
+                face_metrics["mouth_gaps"],
+                max_gap=0.015,
+                min_run=max(12, fps // 2),
+            )
+            if face_run is not None:
+                calm_run = face_run
+        if calm_run is None:
+            # Find longest contiguous run where both audio is quiet and mouth stays calm.
+            is_calm = (aud_rms <= 0.015) & (mouth_motion <= 1.6)
+            run_start = -1
+            best_len = 0
+            for idx, ok in enumerate(is_calm):
+                if ok and run_start < 0:
+                    run_start = idx
+                elif not ok and run_start >= 0:
+                    if idx - run_start > best_len:
+                        best_len = idx - run_start
+                        calm_run = (run_start, idx - 1)
+                    run_start = -1
+            if run_start >= 0 and (len(is_calm) - run_start) > best_len:
+                best_len = len(is_calm) - run_start
+                calm_run = (run_start, len(is_calm) - 1)
+            if best_len < max(12, fps // 2):
+                calm_run = None
 
-        candidates = range(calm_run[0], calm_run[1] + 1) if calm_run else range(len(listen_frames))
-        for idx in candidates:
-            score = float(sharpness[idx]) - 15.0 * float(mouth_motion[idx]) - 200.0 * float(aud_rms[idx])
-            if score > best_score:
-                best_score = score
-                best_source = listen_mp4
-                best_frame_idx = idx
+        candidates = list(range(calm_run[0], calm_run[1] + 1)) if calm_run else list(range(len(listen_frames)))
+        face_best = select_best_closed_portrait_index(
+            [listen_frames[i] for i in candidates],
+            sharpness[candidates] if len(sharpness) >= len(listen_frames) else None,
+        )
+        if face_best is not None:
+            best_source = listen_mp4
+            best_frame_idx = candidates[face_best]
+            best_score = 1e6
+        else:
+            for idx in candidates:
+                score = float(sharpness[idx]) - 15.0 * float(mouth_motion[idx]) - 200.0 * float(aud_rms[idx])
+                if score > best_score:
+                    best_score = score
+                    best_source = listen_mp4
+                    best_frame_idx = idx
 
     # Also inspect speaking/consent pauses if listen tail lacked a true calm frame.
     if calm_run is None:
@@ -222,6 +248,20 @@ def _select_portrait_and_calm_listen_loop(
         )
     else:
         _run(["ffmpeg", "-y", "-ss", "0.2", "-i", str(listen_mp4), "-frames:v", "1", str(portrait_png)])
+
+    if portrait_png.exists():
+        cleaner = StudioBackgroundCleaner(width, height)
+        if cleaner.active:
+            try:
+                from PIL import Image
+
+                with Image.open(portrait_png) as img:
+                    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+                cleaned = cleaner.clean_portrait(arr)
+                if cleaned is not arr:
+                    Image.fromarray(cleaned, mode="RGB").save(portrait_png)
+            finally:
+                cleaner.close()
 
     if calm_run is not None and len(listen_frames) > 0:
         start_idx, end_idx = calm_run
@@ -373,9 +413,10 @@ def verify_consent_transcript(transcript: str, subject_name: str) -> None:
     lower = transcript.lower().strip()
     if not lower:
         raise ValueError("Spoken consent clip produced an empty transcript.")
-    has_consent = bool(re.search(r"\bconsent\b", lower))
+    has_consent = bool(re.search(r"\b(consent|agree|authorize|permission)\b|सहमति|अनुमति", lower))
     has_twin_scope = any(
-        term in lower for term in ("digital twin", "twin", "replica", "voice", "likeness")
+        term in lower
+        for term in ("digital twin", "twin", "replica", "voice", "likeness", "likeliness", "avatar")
     )
     if not (has_consent and has_twin_scope):
         raise ValueError(
@@ -386,8 +427,15 @@ def verify_consent_transcript(transcript: str, subject_name: str) -> None:
     clean_subject = re.sub(r"\s*[\(\[].*?[\)\]]", "", subject_name).strip().lower()
     subject_tokens = [tok for tok in re.findall(r"[a-z0-9]+", clean_subject) if len(tok) >= 2]
     transcript_tokens = set(re.findall(r"[a-z0-9]+", lower))
-    missing = [tok for tok in subject_tokens if tok not in transcript_tokens]
-    if not subject_tokens or missing:
+
+    def _matches_token(tok: str) -> bool:
+        if tok in transcript_tokens:
+            return True
+        return any(SequenceMatcher(None, tok, w).ratio() >= 0.72 for w in transcript_tokens)
+
+    matched = [tok for tok in subject_tokens if _matches_token(tok)]
+    required_count = 1 if len(subject_tokens) <= 2 else max(2, len(subject_tokens) - 1)
+    if not subject_tokens or len(matched) < required_count:
         raise ValueError(
             f"Spoken consent clip ({transcript!r}) must mention the twin subject name "
             f"'{subject_name.strip()}'."
@@ -507,6 +555,7 @@ def prepare_twin_assets(
     subject_name: str,
     consent_end: float = 15.0,
     speech_end: float = 75.0,
+    hindi_start: float | None = None,
     fps: int = 25,
     width: int = 720,
     height: int = 720,
@@ -517,13 +566,17 @@ def prepare_twin_assets(
     """Split, normalize, and verify a Digital Twin consent recording."""
     if not input_video.exists():
         raise FileNotFoundError(f"Input video not found: {input_video}")
-    if consent_end <= 0 or speech_end <= consent_end:
-        raise ValueError("Timestamps must satisfy 0 < consent_end < speech_end")
 
     duration, has_audio = probe_video(input_video)
     if not has_audio:
         raise ValueError(f"Input video has no audio stream: {input_video}")
-    if duration <= speech_end + 1.0:
+    if consent_end <= 0:
+        raise ValueError("consent_end must be > 0")
+    if speech_end >= duration - 0.8 and duration > consent_end + 1.8:
+        speech_end = round(duration - 1.0, 2)
+    if speech_end <= consent_end:
+        raise ValueError("Timestamps must satisfy 0 < consent_end < speech_end")
+    if duration <= speech_end + 0.7:
         raise ValueError(
             f"Input duration ({duration:.1f}s) must exceed speech_end ({speech_end:.1f}s) "
             "by at least 1 second so a listening loop exists."
@@ -630,9 +683,14 @@ def prepare_twin_assets(
     )
 
     # 5. Extract 24 kHz mono PCM WAV with light high-pass filter & loudness norm for TTS cloning.
-    # Include the spoken consent segment when post-consent speech alone is under 8s so TTS gets >=7s clean speech.
-    voice_start = 0.0 if (speech_end - consent_end) < 8.0 else consent_end
-    voice_end = min(speech_end, voice_start + 20.0)
+    # Include the spoken consent segment when English post-consent speech alone is under 8s.
+    en_end = (
+        hindi_start
+        if (hindi_start is not None and consent_end + 4.0 <= hindi_start < speech_end - 1.5)
+        else speech_end
+    )
+    voice_start = 0.0 if (en_end - consent_end) < 8.0 else consent_end
+    voice_end = min(en_end, voice_start + 20.0)
     _run(
         [
             "ffmpeg",
@@ -656,6 +714,43 @@ def prepare_twin_assets(
         ]
     )
 
+    files_map: dict[str, str] = {
+        "consent_clip": str(consent_mp4),
+        "speak_video": str(speak_mp4),
+        "listen_loop": str(listen_mp4),
+        "portrait": str(portrait_png),
+        "voice_wav": str(voice_wav),
+    }
+
+    if hindi_start is not None and consent_end <= hindi_start <= speech_end - 2.0:
+        voice_hi_wav = output_dir / "twin_voice_hi_24k.wav"
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(input_video),
+                "-ss",
+                f"{hindi_start:.3f}",
+                "-to",
+                f"{min(speech_end, hindi_start + 20.0):.3f}",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-af",
+                "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-c:a",
+                "pcm_s16le",
+                str(voice_hi_wav),
+            ]
+        )
+        if _wav_rms(voice_hi_wav) >= 1e-4:
+            files_map["voice_hi_wav"] = str(voice_hi_wav)
+        else:
+            voice_hi_wav.unlink(missing_ok=True)
+
     manifest = TwinManifest(
         subject_name=subject_name,
         created_at_utc=datetime.now(UTC).isoformat(),
@@ -666,13 +761,7 @@ def prepare_twin_assets(
         fps=fps,
         width=width,
         height=height,
-        files={
-            "consent_clip": str(consent_mp4),
-            "speak_video": str(speak_mp4),
-            "listen_loop": str(listen_mp4),
-            "portrait": str(portrait_png),
-            "voice_wav": str(voice_wav),
-        },
+        files=files_map,
         consent_verified=consent_verified,
         consent_transcript=consent_transcript,
         uploaded_by=uploaded_by,

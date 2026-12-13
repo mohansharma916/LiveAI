@@ -14,6 +14,16 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from services.avatar_worker.visual_polish import (
+    StudioBackgroundCleaner,
+    analyze_face_sequence,
+    crossfade_loop_frames,
+    ensure_human_blinks_on_clip,
+    env_flag,
+    find_closed_mouth_run,
+    synthesize_human_idle_frames,
+)
+
 logger = logging.getLogger("avatar_engines")
 
 
@@ -129,6 +139,23 @@ def _select_calm_idle_frames(
     """Filter out talking mouth frames from listen_video so idle never moves lips on silence."""
     if len(frames) <= 2:
         return frames, True
+
+    if mouth_diff_threshold is None and min(width, height) >= 64:
+        frames_rgb = [np.frombuffer(f, dtype=np.uint8).reshape((height, width, 3)) for f in frames]
+        metrics = analyze_face_sequence(frames_rgb)
+        if metrics is not None:
+            run = find_closed_mouth_run(
+                metrics["mouth_gaps"],
+                max_gap=float(os.getenv("IDLE_MOUTH_GAP_THRESHOLD", "0.012")),
+                min_run=min(len(frames), max(12, len(frames) // 4)),
+            )
+            if run is not None:
+                seg_rgb = frames_rgb[run[0] : run[1] + 1]
+                seg_metrics = analyze_face_sequence(seg_rgb) if len(seg_rgb) < len(frames_rgb) else metrics
+                max_shift = float(os.getenv("IDLE_MAX_HEAD_SHIFT", "0.016"))
+                if seg_metrics is not None and float(seg_metrics.get("head_shift", 0.0)) <= max_shift:
+                    return frames[run[0] : run[1] + 1], True
+                return [frames[run[0]]], False
 
     threshold = (
         mouth_diff_threshold
@@ -318,7 +345,30 @@ class LoopPreviewRenderer:
         self.fps = fps
         raw_listen = _decode_mp4_to_rgb_frames(listen_video, width, height, max_seconds=max_loop_seconds)
         calm_listen, self.idle_is_calm = _select_calm_idle_frames(raw_listen, width, height)
-        self._listen_frames = _build_pingpong_cycle(calm_listen)
+        if calm_listen and min(width, height) >= 64:
+            calm_arr = [np.frombuffer(f, dtype=np.uint8).reshape((height, width, 3)).copy() for f in calm_listen]
+            if env_flag("AVATAR_CLEAN_BACKGROUND", True):
+                cleaner = StudioBackgroundCleaner(width, height)
+                try:
+                    if len(calm_arr) == 1:
+                        calm_arr = [cleaner.clean_portrait(calm_arr[0])]
+                    else:
+                        calm_arr = [cleaner.clean_frame(f) for f in calm_arr]
+                finally:
+                    cleaner.close()
+            if env_flag("AVATAR_HUMAN_IDLE", True):
+                calm_listen = ensure_human_blinks_on_clip(calm_arr, fps=fps)
+            else:
+                calm_listen = [np.ascontiguousarray(f, dtype=np.uint8).tobytes() for f in calm_arr]
+        if len(calm_listen) >= 24:
+            self._listen_frames = crossfade_loop_frames(
+                calm_listen,
+                width,
+                height,
+                blend_len=min(10, len(calm_listen) // 3),
+            )
+        else:
+            self._listen_frames = _build_pingpong_cycle(calm_listen)
         self._speak_frames = _build_pingpong_cycle(
             _decode_mp4_to_rgb_frames(speak_video, width, height, max_seconds=max_loop_seconds)
         )
@@ -397,6 +447,11 @@ class _BufferedNeuralMixin:
     def _synthesize_block_frames(self, audio_block: np.ndarray) -> list[bytes]:
         raise NotImplementedError
 
+    def _synthesize_tail_frames(self, real_audio: np.ndarray, padded_audio: np.ndarray) -> list[bytes]:
+        """Synthesize partial flushed tail; subclasses may override to avoid polluting audio context with zeros."""
+        _ = real_audio
+        return self._synthesize_block_frames(padded_audio)
+
     def _on_utterance_flushed(self) -> None:
         """Reset continuity buffers after synthesizing the final flushed tail of an utterance."""
 
@@ -415,9 +470,10 @@ class _BufferedNeuralMixin:
             missing_slices = max(1, len(self._pending_pcm_slices) - len(self._frame_queue))
             padded = np.zeros(self._block_samples, dtype=np.float32)
             tail_len = min(len(self._audio_16k_buf), self._block_samples)
-            padded[:tail_len] = self._audio_16k_buf[:tail_len]
+            real_tail = self._audio_16k_buf[:tail_len].copy()
+            padded[:tail_len] = real_tail
             self._audio_16k_buf = np.zeros(0, dtype=np.float32)
-            tail_frames = self._synthesize_block_frames(padded)
+            tail_frames = self._synthesize_tail_frames(real_tail, padded)
             self._frame_queue.extend(tail_frames[:missing_slices])
             if reset_on_flush:
                 self._on_utterance_flushed()
@@ -472,6 +528,9 @@ class _BufferedNeuralMixin:
             return self._frame_queue.popleft()
         return self._idle_fallback.next_idle_frame()
 
+    def next_idle_frame(self) -> bytes:
+        return self._idle_fallback.next_idle_frame()
+
     def step(
         self,
         pcm_s16le: bytes,
@@ -490,7 +549,7 @@ class _BufferedNeuralMixin:
 
         if self._frame_queue and self._pending_pcm_slices:
             return self._frame_queue.popleft(), self._pending_pcm_slices.popleft()
-        return self._idle_fallback.next_idle_frame(), b"\x00" * len(pcm_s16le)
+        return self.next_idle_frame(), b"\x00" * len(pcm_s16le)
 
     def reset(self) -> None:
         self._audio_16k_buf = np.zeros(0, dtype=np.float32)
@@ -547,6 +606,7 @@ class FlashHeadSharedModel:
         slice_len = max(1, self.frame_num - self.motion_frames_num)
         self.chunk_samples = slice_len * self.sample_rate // self.tgt_fps
         self._active_portrait: Path | None = None
+        self._idle_cache: dict[tuple[str, int, int], list[bytes]] = {}
 
     def prepare_portrait(
         self,
@@ -600,6 +660,14 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         self._model = shared_model
         self._portrait_path = portrait_path.resolve()
         self._base_portrait_rgb, portrait_loaded = _load_portrait_rgb(self._portrait_path, width, height)
+        self._per_frame_matte = env_flag("AVATAR_PER_FRAME_MATTE", False)
+        self._bg_cleaner = StudioBackgroundCleaner(width, height) if portrait_loaded else None
+        self._studio_portrait_path: Path | None = None
+        if portrait_loaded and self._bg_cleaner is not None and self._bg_cleaner.active:
+            cleaned = self._bg_cleaner.clean_portrait(self._base_portrait_rgb)
+            if cleaned is not self._base_portrait_rgb:
+                self._base_portrait_rgb = cleaned
+                self._studio_portrait_path = self._save_studio_portrait(cleaned)
         self._portrait_frame_bytes = self._base_portrait_rgb.tobytes()
 
         smart_composite = os.getenv("FLASHHEAD_SMART_COMPOSITE", "false").lower() == "true"
@@ -614,8 +682,9 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             if (portrait_loaded and smart_composite and not raw_face_crop)
             else None
         )
+        base_portrait_input = self._studio_portrait_path or self._portrait_path
         self._active_portrait_input = (
-            self._composite_spec.crop_portrait_path if self._composite_spec is not None else self._portrait_path
+            self._composite_spec.crop_portrait_path if self._composite_spec is not None else base_portrait_input
         )
         self._model.prepare_portrait(self._active_portrait_input)
 
@@ -629,12 +698,18 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         idle_mode = os.getenv("FLASHHEAD_IDLE_MODE", "auto").strip().lower()
         first_idle = self._idle_fallback._listen_frames[0]
         first_idle_rgb = np.frombuffer(first_idle, dtype=np.uint8).reshape((height, width, 3))
-        pose_diff = float(np.mean(np.abs(first_idle_rgb.astype(np.float32) - self._base_portrait_rgb.astype(np.float32))))
-        self._use_portrait_idle = portrait_loaded and (
+        pose_diff = float(
+            np.mean(np.abs(first_idle_rgb.astype(np.float32) - self._base_portrait_rgb.astype(np.float32)))
+        )
+        use_portrait_idle = portrait_loaded and (
             idle_mode == "portrait"
             or not self._idle_fallback.idle_is_calm
+            or len(self._idle_fallback._listen_frames) < 12
             or pose_diff > 14.0
         )
+        self._use_portrait_idle = use_portrait_idle
+        self._human_idle_frames = self._build_idle_frames(use_portrait_idle)
+        self._idle_idx = 0
 
         self._audio_dq: deque[float] = deque(
             [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
@@ -642,10 +717,96 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
         default_chunk = int(os.getenv("FLASHHEAD_CHUNK_SAMPLES", str(self._model.chunk_samples)))
         self._init_session_queues(default_chunk)
 
+    def _build_idle_frames(self, use_portrait_idle: bool) -> list[bytes]:
+        if not use_portrait_idle:
+            return self._idle_fallback._listen_frames
+        if not env_flag("AVATAR_HUMAN_IDLE", True) or min(self.width, self.height) < 64:
+            return [self._portrait_frame_bytes]
+
+        if env_flag("AVATAR_NEURAL_IDLE", True) and self._composite_spec is None:
+            neural = self._build_neural_idle_frames()
+            if len(neural) >= 24:
+                return neural
+        return synthesize_human_idle_frames(
+            self._base_portrait_rgb,
+            fps=self.fps,
+            duration_sec=3.2,
+        )
+
+    def _build_neural_idle_frames(self, blocks: int = 3) -> list[bytes]:
+        """Generate natural anatomical blinks & breathing directly from FlashHead on silence."""
+        if not isinstance(self._model, FlashHeadSharedModel):
+            return []
+        cache = getattr(self._model, "_idle_cache", None)
+        cache_key = (str(self._active_portrait_input), self.width, self.height)
+        if isinstance(cache, dict) and cache_key in cache:
+            return cache[cache_key]
+
+        silence_block = np.zeros(self._model.chunk_samples, dtype=np.float32)
+        dq: deque[float] = deque(
+            [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
+        )
+        raw_frames: list[bytes] = []
+        try:
+            self._model.reset_motion(self._active_portrait_input)
+            for _ in range(blocks):
+                dq.extend(silence_block.tolist())
+                embeds = self._model.get_audio_embedding(
+                    self._model.pipeline,
+                    np.asarray(dq, dtype=np.float32),
+                    self._model.audio_start_idx,
+                    self._model.audio_end_idx,
+                )
+                out = self._model.run_pipeline(self._model.pipeline, embeds)
+                out = out[self._model.motion_frames_num :]
+                arr = out.detach().cpu().numpy() if hasattr(out, "detach") else np.asarray(out)
+                if arr.dtype != np.uint8:
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                for frame in arr:
+                    raw_frames.append(_resize_rgb_array(frame, self.width, self.height))
+            self._model.reset_motion(self._active_portrait_input)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            logger.debug("Neural silent idle fallback to portrait synthesis: %s", exc)
+            return []
+
+        if len(raw_frames) < 24 or len(set(raw_frames[: min(8, len(raw_frames))])) < 3:
+            return []
+        looped = crossfade_loop_frames(raw_frames, self.width, self.height, blend_len=10)
+        if isinstance(cache, dict):
+            cache[cache_key] = looped
+        return looped
+
+    def _save_studio_portrait(self, clean_rgb: np.ndarray) -> Path:
+        """Persist studio-cleaned portrait next to twin portrait (or temp dir if read-only)."""
+        from PIL import Image
+
+        candidate = self._portrait_path.parent / f".studio_{self._portrait_path.stem}_{self.width}x{self.height}.png"
+        try:
+            Image.fromarray(clean_rgb, mode="RGB").save(candidate)
+            return candidate
+        except OSError:
+            fd, tmp_name = tempfile.mkstemp(prefix="flashhead_studio_", suffix=".png")
+            os.close(fd)
+            path = Path(tmp_name)
+            Image.fromarray(clean_rgb, mode="RGB").save(path)
+            return path
+
     def next_idle_frame(self) -> bytes:
-        if self._use_portrait_idle:
-            return self._portrait_frame_bytes
-        return self._idle_fallback.next_idle_frame()
+        frame = self._human_idle_frames[self._idle_idx % len(self._human_idle_frames)]
+        self._idle_idx += 1
+        return frame
+
+    def close(self) -> None:
+        if self._bg_cleaner is not None:
+            self._bg_cleaner.close()
+
+    def _synthesize_tail_frames(self, real_audio: np.ndarray, padded_audio: np.ndarray) -> list[bytes]:
+        """Render padded tail without polluting permanent wav2vec sliding history with trailing zeros."""
+        saved_dq = deque(self._audio_dq, maxlen=self._audio_dq.maxlen)
+        frames = self._synthesize_block_frames(padded_audio)
+        saved_dq.extend(real_audio.tolist())
+        self._audio_dq = saved_dq
+        return frames
 
     def _synthesize_block_frames(self, audio_block: np.ndarray) -> list[bytes]:
         self._model.prepare_portrait(self._active_portrait_input)
@@ -664,12 +825,21 @@ class SoulXFlashHeadRenderer(_BufferedNeuralMixin):
             arr = np.clip(arr, 0, 255).astype(np.uint8)
         if self._composite_spec is not None:
             return [self._composite_spec.compose(frame) for frame in arr]
-        return [_resize_rgb_array(frame, self.width, self.height) for frame in arr]
+        out_frames: list[bytes] = []
+        for frame in arr:
+            resized = _resize_rgb_array_np(frame, self.width, self.height)
+            if self._per_frame_matte and self._bg_cleaner is not None and self._bg_cleaner.active:
+                resized = self._bg_cleaner.clean_frame(resized)
+            out_frames.append(resized.tobytes())
+        return out_frames
 
     def _on_utterance_flushed(self) -> None:
         self._audio_dq = deque(
             [0.0] * self._model.cached_audio_len, maxlen=self._model.cached_audio_len
         )
+        self._idle_idx = 0
+        if self._bg_cleaner is not None:
+            self._bg_cleaner.reset_temporal()
         self._model.reset_motion(self._active_portrait_input)
 
     def reset(self) -> None:

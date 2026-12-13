@@ -13,9 +13,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from livekit import api, rtc
 from pydantic import BaseModel, Field
+
+import numpy as np
 
 from agent.config import Settings, load_settings
 from agent.twin_registry import resolve_twin_profile, sanitize_twin_id
@@ -128,7 +131,8 @@ class LiveKitAvatarPublisher:
         self._buffer = buffer
         self._render_lock = render_lock
         self._room: rtc.Room | None = None
-        self._running = False
+        self._running = True
+        self._connecting = False
 
     def _mint_token(self, room_name: str) -> str:
         token = (
@@ -174,8 +178,16 @@ class LiveKitAvatarPublisher:
         """Connect to LiveKit room and stream off-thread rendered A/V frames until stopped."""
         self._room = rtc.Room()
         try:
+            if not self._running:
+                return
             jwt = self._mint_token(room_name)
-            await self._room.connect(self._settings.livekit_url, jwt)
+            self._connecting = True
+            try:
+                await self._room.connect(self._settings.livekit_url, jwt)
+            finally:
+                self._connecting = False
+            if not self._running:
+                return
             logger.info("Avatar worker connected to LiveKit room=%s", room_name)
 
             video_source = rtc.VideoSource(self._renderer.width, self._renderer.height)
@@ -199,12 +211,22 @@ class LiveKitAvatarPublisher:
                 rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
             )
 
-            self._running = True
+            if not self._running:
+                return
             frame_interval = 1.0 / self._renderer.fps
             samples_per_frame = self._settings.tts_sample_rate // self._renderer.fps
-            # Pre-seed WebRTC audio jitter cushion so scheduler sleep variance never underruns AudioSource.
+            # Pre-seed 2 time-aligned A/V idle pairs so WebRTC AudioSource starts synchronized with VideoSource.
             silent_cushion = b"\x00" * (samples_per_frame * 2)
-            for _ in range(4):
+            for _ in range(2):
+                seed_rgb = self._renderer.next_idle_frame()
+                video_source.capture_frame(
+                    rtc.VideoFrame(
+                        self._renderer.width,
+                        self._renderer.height,
+                        rtc.VideoBufferType.RGB24,
+                        seed_rgb,
+                    )
+                )
                 await audio_source.capture_frame(
                     rtc.AudioFrame(
                         data=silent_cushion,
@@ -223,7 +245,7 @@ class LiveKitAvatarPublisher:
                 while self._running:
                     if not self._buffer.has_pending_input():
                         try:
-                            await asyncio.wait_for(self._buffer.wait_for_input(), timeout=0.16)
+                            await asyncio.wait_for(self._buffer.wait_for_input(), timeout=0.55)
                         except TimeoutError:
                             if callable(drain_tail_fn):
                                 tail_gen = self._buffer.generation
@@ -259,6 +281,9 @@ class LiveKitAvatarPublisher:
             started_at = next_tick
             saw_caller = False
             empty_since: float | None = None
+            last_speak_rgb: np.ndarray | None = None
+            idle_blend_remaining = 0
+            fade_steps = 4
 
             try:
                 while (
@@ -290,11 +315,30 @@ class LiveKitAvatarPublisher:
                     if cur_gen != queue_gen:
                         ready_av.clear()
                         queue_gen = cur_gen
+                        last_speak_rgb = None
+                        idle_blend_remaining = 0
 
                     if ready_av:
                         rgb, synced_pcm = ready_av.popleft()
+                        last_speak_rgb = np.frombuffer(rgb, dtype=np.uint8).reshape(
+                            (self._renderer.height, self._renderer.width, 3)
+                        )
+                        idle_blend_remaining = fade_steps
                     else:
                         rgb = self._renderer.next_idle_frame()
+                        if idle_blend_remaining > 0 and last_speak_rgb is not None:
+                            # Smoothly fade speaking pose into resting idle across 4 frames (no snap cuts).
+                            step_idx = fade_steps - idle_blend_remaining + 1
+                            alpha = step_idx / (fade_steps + 1)
+                            idle_arr = np.frombuffer(rgb, dtype=np.uint8).reshape(
+                                (self._renderer.height, self._renderer.width, 3)
+                            )
+                            blended = (
+                                last_speak_rgb.astype(np.float32) * (1.0 - alpha)
+                                + idle_arr.astype(np.float32) * alpha
+                            )
+                            rgb = np.clip(blended, 0.0, 255.0).astype(np.uint8).tobytes()
+                            idle_blend_remaining -= 1
                         synced_pcm = b"\x00" * (samples_per_frame * 2)
 
                     vframe = rtc.VideoFrame(
@@ -325,6 +369,9 @@ class LiveKitAvatarPublisher:
                 producer_task.cancel()
         finally:
             self._running = False
+            close_fn = getattr(self._renderer, "close", None)
+            if callable(close_fn):
+                close_fn()
             if sessions is not None:
                 current = sessions.get(room_name)
                 if current is not None and current.publisher is self:
@@ -524,7 +571,7 @@ async def stop_session(req: SessionRequest) -> dict[str, str]:
     if sess is None:
         return {"status": "not_found", "room_name": req.room_name}
     sess.publisher.stop()
-    if sess.task is not None:
+    if sess.task is not None and not sess.publisher._connecting:
         sess.task.cancel()
     return {"status": "stopped", "room_name": req.room_name}
 

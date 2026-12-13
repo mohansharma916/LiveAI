@@ -238,3 +238,67 @@ async def test_multiroom_avatar_worker_isolation_cap_and_crash_cleanup(
         worker_mod._STATE.update(
             {"settings": None, "backends": {}, "render_lock": None, "sessions": {}, "sessions_lock": None}
         )
+
+
+def test_consent_fuzzy_indian_name_and_multiphase_onboard_with_hindi(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts.prepare_twin_assets import verify_consent_transcript
+
+    # Handles slight Deepgram phonetic variations cleanly while rejecting wrong names
+    verify_consent_transcript(
+        "I, Sorabh, consent to the creation of a digital twin replica of my voice and likeliness.",
+        "Saurabh Sharma",
+    )
+    with pytest.raises(ValueError, match="subject name"):
+        verify_consent_transcript(
+            "I, Rahul, consent to the creation of a digital twin of my voice.",
+            "Saurabh Sharma",
+        )
+
+    consent_mp4 = tmp_path / "phase1.mp4"
+    speech_mp4 = tmp_path / "phase2.mp4"
+    pose_muted_mp4 = tmp_path / "phase3_silent.mp4"
+    _make_test_mp4(consent_mp4, duration=3)
+    _make_test_mp4(speech_mp4, duration=10)
+    # Build silent pose clip WITHOUT audio stream to verify browser phase-3 stitching handles muted video!
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(pose_muted_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    twins_root = tmp_path / "twins_multi"
+    monkeypatch.setenv("TWINS_DIR", str(twins_root))
+    monkeypatch.setenv("CONTROL_API_TOKEN", "ctrl-secret")
+    monkeypatch.setenv("REQUIRE_CONSENT_VERIFICATION", "true")
+    monkeypatch.setattr(
+        "scripts.prepare_twin_assets.transcribe_consent_audio",
+        lambda _w, _s: "I, Rohan, consent to the creation of a digital twin of my voice and likeness.",
+    )
+
+    headers = {"X-Control-Token": "ctrl-secret", "X-Authenticated-User": "owner-rohan"}
+    with (
+        TestClient(control_app) as client,
+        consent_mp4.open("rb") as f1,
+        speech_mp4.open("rb") as f2,
+        pose_muted_mp4.open("rb") as f3,
+    ):
+        resp = client.post(
+            "/api/twins/onboard",
+            data={"subject_name": "Rohan Verma"},
+            files={
+                "video": ("phase1.mp4", f1, "video/mp4"),
+                "speech_video": ("phase2.mp4", f2, "video/mp4"),
+                "pose_video": ("phase3.mp4", f3, "video/mp4"),
+            },
+            headers=headers,
+        )
+    assert resp.status_code == 200, resp.text
+    twin = resp.json()["twin"]
+    assert twin["id"] == "rohan-verma"
+    assert (twins_root / "rohan-verma" / "twin_voice_24k.wav").exists()
+    assert (twins_root / "rohan-verma" / "twin_voice_hi_24k.wav").exists()
